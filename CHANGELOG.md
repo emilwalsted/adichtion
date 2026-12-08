@@ -26,10 +26,12 @@ Files whose channels all run at the tick rate read exactly as before.
   `block_minmax` count them, `Record.block_ticks` and `BLOCK_TICKS` describe only the record's blocks, and its
   `ChannelRecordInfo.ticks`, `block_ticks` and `blocks[].ticks` count its own samples. Every other channel is numbered
   as before.
-- **`Record.read_ticks` holds a channel's last sample to the end of the record,** where it raised an error after the
-  last sample's interval (adichtion's choice: LabChart's own export of such a channel has not been seen). It returns
-  NaN for a record without a sample of the channel, and it refuses a rate the tick rate is not a whole multiple of
-  with a message that says to export the channel on its own.
+- **`Record.read_ticks` holds a channel's last sample to the end of the record** (adichtion's choice: LabChart's own
+  export of such a channel has not been seen), and so does `decimate.upsample_like_labchart`, which raised an
+  `IndexError` after the last sample's interval. `read_ticks` returns NaN for a record in which a `.adicht` channel
+  below the tick rate stores no sample, refuses a rate the tick rate is not a whole multiple of with a message that
+  says to export the channel on its own, and up-samples 2^20 ticks at a time, so that its working memory stays near
+  100 MB (about 100 bytes a tick before: a gigabyte for a 90-minute record at 2 kHz).
 - **A channel below the tick rate in a file whose records are each one block** (16000 ticks at most) reads by the same
   rule as a channel with blocks of its own: the rate of its channel entry, and sample *k* at *k* divided by that rate.
   1.1.0 opened such a file only when the channel's samples divided the record's ticks, took the rate from its samples
@@ -40,27 +42,27 @@ Files whose channels all run at the tick rate read exactly as before.
 
 - **Files with channels sampled below the tick rate open** (GitHub issue #1). LabChart 8 for Windows gives such a
   channel a block index of its own, counted at its own rate: one entry per record in the reported file, whose records
-  have hundreds of blocks. 1.1.0 refused the file with `BlocksFormatError`, and `adichtion check` called it damaged.
+  have 675 or 676 blocks. 1.1.0 refused the file with `BlocksFormatError`, and `adichtion check` called it damaged.
   Every part of adichtion now reads each channel through its own blocks: the viewer, the exports, `adichtion check`,
-  `verify`, `infer` and `bench`. Inferred, until such a file and LabChart's export of it can be compared: that a longer
-  channel fills further blocks of 16000 of its own samples, and that sample *k* sits at *k* divided by the channel's
-  rate from the record start, as in a LabChart for Mac document. When the Map stream cannot be parsed, the fallback
-  scan knows no channel rates and can read such a file wrongly (docs/FORMAT.md §9.2); the app's file summary and
-  `adichtion info` say when the scan was used.
+  `verify`, `infer` and `bench`. Inferred, until such a file and a LabChart text export of it can be compared here:
+  that a longer channel fills further blocks of 16000 of its own samples, and that sample *k* sits at *k* divided by
+  the channel's rate from the record start, as in a LabChart for Mac document. When the Map stream cannot be parsed,
+  the fallback scan knows no channel rates and can read such a file wrongly (docs/FORMAT.md §9.2); the app's file
+  summary and `adichtion info` say when the scan was used.
 - **Exports of such channels:** a table of channels at different rates has a row per tick, and every slower channel is
   up-sampled by the rule LabChart's export follows for a LabChart for Mac document (not yet checked against a LabChart
   export of a `.adicht` file). A channel whose rate does not divide the tick rate cannot be up-sampled, and the export
   says to export it on its own. A table of channels at one rate below the tick rate runs to the longest of them, and a
-  shorter channel ends in NaN (`nan` in text, CSV and TSV, an empty cell in Excel).
+  shorter channel ends in NaN (`nan` in text, CSV and TSV, NaN in MATLAB, an empty cell in Excel).
 - `adichtion verify` compares an export of channels at different rates with the table the export has; 1.1.0 read
   every channel at the first channel's rate and stopped with an error or reported a mismatch, also for a LabChart for
-  Mac document's decimated channels. An export without rows now gives a message instead of a traceback, and a NaN cell
-  must be NaN on both sides.
+  Mac document's decimated channels. A NaN cell must be NaN on both sides.
 - `adichtion infer` compares a channel only with channels stored at its rate and with as many samples, leaves out the
   Spirometry Flow and moving RMS tests for a channel not stored at every tick (integrating over its own sample
-  interval), and skips channels the file does not store. 1.1.0 stopped with an error on files with channels at
-  different rates, and with `--all` or `--channels` on LabChart for Mac documents with channels kept every n-th tick
-  or with calculated channels that are not stored.
+  interval), and leaves channels the file does not store out of `--all` and out of every comparison. 1.1.0 stopped
+  with an error whenever it tested a channel of a `.adicht` file with channels at different rates, and with `--all`
+  or `--channels` on LabChart for Mac documents with channels kept every n-th tick or with calculated channels that
+  are not stored.
 - Zoomed in between two samples of a channel not stored at every tick (also a LabChart for Mac document's decimated
   channels), the viewer draws the line that joins them, and *Zoom to fit* fits it; it showed nothing there before.
 - An export of channels not stored at every tick (also a LabChart for Mac document's decimated channels on their own)
