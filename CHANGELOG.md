@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.1] – 2026-12-08
+
+Files in which some channels are sampled below the tick rate, as LabChart 8 for Windows writes them, now open in the
+app, the library and the command line (GitHub issue #1). Files whose channels all run at the tick rate read exactly
+as before.
+
 ### Fixed
 
 - **Files with channels sampled below the tick rate open** (GitHub issue #1). LabChart 8 for Windows stores such a
