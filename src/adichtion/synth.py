@@ -102,10 +102,15 @@ class SynthChannel:
     range_volts: float = 10.0               # int16 channels: LSB = range * 1.024 / 32768
     unpacked_blocks: Sequence[tuple[int, int]] = ()     # (record, block) pairs written unpacked (float only)
     lsb: Optional[float] = None             # float32 channels: scale of the stored values (default 2**-15)
+    rate_hz: Optional[int] = None           # sampled below the tick rate: its own rate (None: the tick rate)
 
     @property
     def is_float(self) -> bool:
         return self.dtype == "float32"
+
+    def is_slow(self, tick_rate: int) -> bool:
+        """Sampled below the tick rate: the channel fills blocks of its own (docs/FORMAT.md §4.4)."""
+        return self.rate_hz is not None and self.rate_hz != tick_rate
 
     @property
     def stored_lsb(self) -> float:
@@ -120,7 +125,9 @@ class SynthRecord:
     start_utc: float = 1_700_000_000.0
     utc_offset_s: float = 3600.0
     comments: list[tuple[int, int, str]] = field(default_factory=list)   # (tick, channel or -1, text)
-    data: dict[int, np.ndarray] = field(default_factory=dict)            # channel -> samples (ticks long)
+    # channel -> samples: ``ticks`` long, or for a channel sampled below the tick rate its own samples
+    # (sample k at tick k * tick_rate / rate_hz; at most ceil(ticks * rate_hz / tick_rate) of them)
+    data: dict[int, np.ndarray] = field(default_factory=dict)
     videos: Optional[tuple[str, float, float, float, float]] = None      # (file name, start, stop, video start, offset)
 
 
@@ -128,20 +135,65 @@ def _blocks_of(r: SynthRecord) -> list[int]:
     return [min(BLOCK_TICKS, r.ticks - t) for t in range(0, r.ticks, BLOCK_TICKS)]
 
 
-def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRecord]):
-    """Return ``(stream bytes, index)`` where ``index[(record, block, channel)] = (offset, min, max)``."""
+def _own_blocks(n: int) -> list[int]:
+    """The blocks of a channel sampled below the tick rate: 16000 of its own samples each, the last shorter."""
+    return [min(BLOCK_TICKS, n - s) for s in range(0, n, BLOCK_TICKS)]
+
+
+def _slow_samples(c: SynthChannel, r: SynthRecord, ci: int, tick_rate: int) -> np.ndarray:
+    """The samples of a channel sampled below the tick rate, checked against the record's length."""
+    x = np.asarray(r.data[ci])
+    most = -(-r.ticks * c.rate_hz // tick_rate)
+    if not 0 < c.rate_hz < tick_rate or len(x) > most:
+        raise ValueError(f"channel {ci + 1}: {len(x)} samples at {c.rate_hz} Hz do not fit a record of "
+                         f"{r.ticks} ticks at {tick_rate} Hz")
+    return x
+
+
+def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRecord], tick_rate: int = 1000,
+                        slow_placement: str = "complete"):
+    """Return ``(stream bytes, index)`` where ``index[(record, block, channel)] = (offset, min, max)``.
+
+    A channel sampled below the tick rate has blocks of its own (``block`` counts them).  Where they go in
+    the chain: ``"complete"`` writes each after the record block in which its last sample falls (a partial
+    last block after the record's last block), ``"record_start"`` all of a record's before its first block."""
+    if slow_placement not in ("complete", "record_start"):
+        raise ValueError(f"unknown slow_placement {slow_placement!r}")
     out = bytearray(BLOCKS_MAGIC)
     index: dict[tuple[int, int, int], tuple[int, float, float]] = {}
+
+    def put(ri: int, bi: int, ci: int, x: np.ndarray, c: SynthChannel, prev_last: float = 0.0) -> None:
+        index[(ri, bi, ci)] = (len(out), float(x.min()), float(x.max()))
+        out.extend(subblock(x, c.is_float, (ri, bi) not in tuple(c.unpacked_blocks), prev_last))
+
     for ri, r in enumerate(records):
+        blocks = _blocks_of(r)
+        # the blocks of the slow channels, each with the record block after which it is written
+        slow: list[tuple[int, int, int, np.ndarray]] = []
+        for ci, c in enumerate(channels):
+            if not c.is_slow(tick_rate):
+                continue
+            x = _slow_samples(c, r, ci, tick_rate)
+            s = 0
+            for k, n in enumerate(_own_blocks(len(x))):
+                last_tick = (s + n - 1) * tick_rate // c.rate_hz
+                after = -1 if slow_placement == "record_start" else \
+                    (last_tick // BLOCK_TICKS if n == BLOCK_TICKS else len(blocks) - 1)
+                slow.append((min(after, len(blocks) - 1), ci, k, x[s:s + n]))
+                s += n
+        for _after, ci, k, x in [b for b in slow if b[0] < 0]:
+            put(ri, k, ci, x, channels[ci])
         t0 = 0
         prev_last = [0.0] * len(channels)
-        for bi, bt in enumerate(_blocks_of(r)):
+        for bi, bt in enumerate(blocks):
             for ci, c in enumerate(channels):
+                if c.is_slow(tick_rate):
+                    continue
                 x = np.asarray(r.data[ci])[t0:t0 + bt]
-                packed = (ri, bi) not in tuple(c.unpacked_blocks)
-                index[(ri, bi, ci)] = (len(out), float(x.min()), float(x.max()))
-                out += subblock(x, c.is_float, packed, prev_last[ci])
+                put(ri, bi, ci, x, c, prev_last[ci])
                 prev_last[ci] = float(x[-1]) if c.is_float else 0.0
+            for _after, ci, k, x in [b for b in slow if b[0] == bi]:
+                put(ri, k, ci, x, channels[ci])
             t0 += bt
     return bytes(out), index
 
@@ -213,9 +265,16 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
             t0 += bt
         out += counted(len(channels))
         for ci, c in enumerate(channels):
+            # a channel sampled below the tick rate counts ticks at its own rate and fills blocks of up to
+            # 16000 samples of its own (inferred); its block length is its tick count when that is shorter (the
+            # one such file reported: one block of 10798 ticks, block length 10798; docs/FORMAT.md §4.4)
+            rate = c.rate_hz if c.is_slow(tick_rate) else tick_rate
+            ch_blocks = _own_blocks(len(_slow_samples(c, r, ci, tick_rate))) if c.is_slow(tick_rate) else blocks
+            ch_ticks = sum(ch_blocks) if c.is_slow(tick_rate) else r.ticks
+            block_len = min(BLOCK_TICKS, ch_ticks) if c.is_slow(tick_rate) else BLOCK_TICKS
             dtag = DTYPE_TAG_BASE | (3 if c.is_float else 1)
             out += b"\x01" + struct.pack("<IiiII", ENTRY_TAG, 3 if v29 else 2, ci, 1 if v29 else 0x80000000, dtag)
-            out += struct.pack("<iii", 1, 0, 1) + bytes(12) + struct.pack("<ii", 1, 0) + struct.pack("<q", tick_rate)
+            out += struct.pack("<iii", 1, 0, 1) + bytes(12) + struct.pack("<ii", 1, 0) + struct.pack("<q", rate)
             if ci in units_ids:
                 out += struct.pack("<I", units_ids[ci])
             else:
@@ -228,11 +287,11 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
                     out += struct.pack("<I", setup_ids[ci])
                 else:
                     setup_ids[ci] = next_id
-                    out += struct.pack("<Ii", NEW_OBJECT | next_id, 2) + tagged("ChannelDataSource") + tagged(_channel_xml(ci, c, tick_rate))
+                    out += struct.pack("<Ii", NEW_OBJECT | next_id, 2) + tagged("ChannelDataSource") + tagged(_channel_xml(ci, c, rate))
                     next_id += 1
-            out += struct.pack("<qiii", r.ticks, ri, BLOCK_TICKS, BLOCK_TICKS)
-            out += counted(len(blocks))
-            for bi, bt in enumerate(blocks):
+            out += struct.pack("<qiii", ch_ticks, ri, block_len, BLOCK_TICKS)
+            out += counted(len(ch_blocks))
+            for bi, bt in enumerate(ch_blocks):
                 off, mn, mx = block_index[(ri, bi, ci)]
                 out += struct.pack("<IqiiffQ", dtag, 0, bt, 0, mn, mx, off)
         first_block += len(blocks)
@@ -241,7 +300,8 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
     for c in channels:
         out += tagged(c.title)
     if v29:
-        raw_total = sum(r.ticks * (4 if c.is_float else 2) for r in records for c in channels)
+        raw_total = sum((len(r.data[ci]) if c.is_slow(tick_rate) else r.ticks) * (4 if c.is_float else 2)
+                        for r in records for ci, c in enumerate(channels))
         out += struct.pack("<qq", raw_total, blocks_size) + tagged("")
     else:
         out += bytes(16)
@@ -364,12 +424,16 @@ def build_container(streams: dict, cluster_size: int = 4096, version: int = 29, 
 
 def write_synthetic(path, channels: Sequence[SynthChannel], records: Sequence[SynthRecord], tick_rate: int = 1000,
                     cluster_size: int = 4096, version: int = 29, layout: str = "sequential",
-                    video: bool = False, fragment: bool = False) -> None:
+                    video: bool = False, fragment: bool = False, slow_placement: str = "complete") -> None:
     """Write a synthetic document.  ``version`` selects the v26 or v29 flavour
     of the Map stream (``layout="legacy"`` writes the scan-only layout);
     ``video=True`` adds the video module's stream; ``fragment=True`` lays the
-    streams out in non-contiguous cluster chains (see :func:`build_container`)."""
-    blocks, index = build_blocks_stream(channels, records)
+    streams out in non-contiguous cluster chains (see :func:`build_container`).
+    Channels with a ``rate_hz`` below ``tick_rate`` are written with blocks of their own, placed in
+    the chain as ``slow_placement`` says (:func:`build_blocks_stream`)."""
+    if layout == "legacy" and any(c.is_slow(tick_rate) for c in channels):
+        raise ValueError("the legacy layout has no channel entries to give a channel its own rate")
+    blocks, index = build_blocks_stream(channels, records, tick_rate, slow_placement)
     if layout == "legacy":
         mp = build_map_stream_legacy(channels, records, tick_rate)
     else:

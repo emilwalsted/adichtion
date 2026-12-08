@@ -38,6 +38,9 @@ def legacy_curve(f, timeline, channel, t0, t1, n_buckets, coarse=False):
             x, y = lod.interleave(t + b.start_s, mn, mx)
             levels.add("coarse" if coarse else "envelope")
         elif n_samples <= 2 * n_part:
+            if spt < 1:         # added with slow .adicht channels: a sample beyond each end of the range
+                pad = int(np.ceil(1 / spt)) if spt > 0 else 0
+                start, stop = max(0, start - pad), min(b.ticks, stop + pad)
             y = rec.read(channel, start, stop)
             x = rec.time(start, stop, channel) + b.start_s
             levels.add("samples")

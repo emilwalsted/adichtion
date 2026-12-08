@@ -44,7 +44,7 @@ def _round(x: float) -> float:
 def run_bench(path: str, width: int = DEFAULT_WIDTH, export_seconds: Optional[float] = None,
               decode_blocks: int = 40, cursor_lookups: int = 200) -> dict:
     """Run every measurement and return the report (see the module docstring)."""
-    from .export import export_selections
+    from .export import can_upsample, export_selections, table_plan
     from .ui import lod
     from .ui.timeline import Timeline
 
@@ -103,7 +103,7 @@ def run_bench(path: str, width: int = DEFAULT_WIDTH, export_seconds: Optional[fl
         # decoding single blocks of the first channel with data, cold
         f.clear_cache()
         ch = channels[0]
-        keys = [(r.index, b) for r in f.records for b in range(len(r.block_ticks))]
+        keys = [(r.index, b) for r in f.records for b in range(r.n_blocks(ch))]     # the channel's own blocks
         step = max(1, len(keys) // max(1, decode_blocks))
         picked = keys[::step][:decode_blocks]
         t = time.perf_counter()
@@ -131,12 +131,16 @@ def run_bench(path: str, width: int = DEFAULT_WIDTH, export_seconds: Optional[fl
             span = min(float(export_seconds), rec.duration_s)
             start = max(0.0, rec.duration_s / 2.0 - span / 2.0)
             sel = rec.selection(start, start + span)
+            # one table of every channel that can share it: a rate the tick rate is not a whole multiple of
+            # cannot be up-sampled (Record.read_ticks), and such a channel is left out
+            up = table_plan(rec, channels)[1]
+            shared = [c for c in channels if c not in up or can_upsample(rec, c)] or channels[:1]
             f.clear_cache()
             with tempfile.TemporaryDirectory(prefix="adichtion-bench-") as tmp:
                 out_path = os.path.join(tmp, "export.txt")
-                ms, rows = _ms(lambda: export_selections(f, [sel], channels, out_path, fmt="txt"))
+                ms, rows = _ms(lambda: export_selections(f, [sel], shared, out_path, fmt="txt"))
                 out_bytes = os.path.getsize(out_path)
-            report["export"] = {"seconds": _round(span), "rows": int(rows), "channels": len(channels),
+            report["export"] = {"seconds": _round(span), "rows": int(rows), "channels": len(shared),
                                 "ms": _round(ms), "bytes": out_bytes}
         report["cache_after"] = dict(zip(("hits", "misses"), f.cache_stats()))
         return report

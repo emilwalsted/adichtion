@@ -10,7 +10,9 @@ level description lives in [`docs/FORMAT.md`](docs/FORMAT.md). Raw (int16)
 and calculated (float32) channels are decoded sample-exact (verified against
 LabChart's own text and MATLAB exports); comments, record start times,
 channel titles, input ranges, the two-point units conversion, the per-block
-min/max index and the video-capture clips are read as well. The *definitions*
+min/max index and the video-capture clips are read as well. Channels sampled
+below the others' rate keep their own sampling rate (that layout is known from
+one user's file so far, see [`docs/FORMAT.md`](docs/FORMAT.md) §4.4). The *definitions*
 of calculated channels are not in these files; `adichtion infer` recovers them
 from the data (Arithmetic, RMS, Integral, Spirometry Flow and Volume) and
 `adichtion macsettings` reads them from a LabChart for Mac document or
@@ -119,7 +121,10 @@ them, with the block labels and comment flags in a strip above the channels.
   interval as LabChart-style text, CSV, a tab-separated table, an Excel workbook or a MATLAB file, for the channels
   shown, all channels or a choice. Channels of different sampling rates share
   one table at the tick rate, the slower ones up-sampled as LabChart's own
-  export does; the dialog says which.
+  export does (verified for LabChart for Mac documents; a `.adicht` channel
+  sampled below the tick rate follows the same rule, its last sample held to
+  the end of the record); a channel whose rate the tick rate is not a whole
+  multiple of is exported on its own. The dialog says which.
 
 The traces are drawn from the file's own per-block min/max index first and
 refined from the decoded samples in a worker thread, so a 300 MB file pans
@@ -141,7 +146,7 @@ with AdichtFile("recording.adicht") as f:
     raw = rec.read_raw(1, 0, 4000)          # int16 ADC counts as stored
     rec.value_label(1)                      # 'cmH2O', 'V', 'converted' or 'counts'
     sel = rec.selection_between("start", "stop")            # tick range between two comments
-    t0, t1, lo, hi = rec.block_envelope(0)  # min/max per 16000-tick block, straight from the file's index
+    t0, t1, lo, hi = rec.block_envelope(0)  # min/max per storage block, straight from the file's index
     t_env, lo, hi = rec.overview(0, 2000)   # min/max envelope for drawing a whole record
     rec.video                               # VideoClip(file_name='Record1.wmv', offset_s=0.46, ...) or None
     rec.video.file_time(12.0)               # position in the video file of record time 12 s (camera delay included)
@@ -152,9 +157,10 @@ for ch, hyps in infer_record(rec).items():  # what each float32 channel is, e.g.
     print(ch + 1, hyps[0])                  # "RMS of Ch1, window 200 samples (50 ms), centred: 100 before, 99 after  (exact; ...)"
 ```
 
-Opening a file only parses metadata; samples are decoded per 16000-tick block
-on demand (every block is self-contained) and cached, so a viewer can page
-through a 300 MB file freely. Units are per record, as LabChart stores them.
+Opening a file only parses metadata; samples are decoded per storage block
+(16000 ticks, or 16000 of its own samples for a channel sampled below the tick
+rate) on demand (every block is self-contained) and cached, so a viewer can
+page through a 300 MB file freely. Units are per record, as LabChart stores them.
 
 ## Command line
 

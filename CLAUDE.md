@@ -151,6 +151,15 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `Record.tick_to_sample`/`n_samples`/`sample_at` (Mac channels can store every
   40th tick), and read a NaN min/max in the index as "not stored"
   (`block_minmax(..., fill=False)` never decodes; `fill=True` does and caches).
+- **A channel's blocks are its own** (`docs/FORMAT.md` §4.4, `docs/beslutninger.md` 2026-12-08): a `.adicht`
+  channel sampled below the tick rate fills blocks of up to 16000 of its own samples, counted at its own rate, so it
+  usually has fewer blocks than its record. Never take `Record.block_ticks` or `BLOCK_TICKS` for a channel's blocks: use
+  `Record.n_blocks(c)` (the numbers `decode_block` takes), `block_spans(c)` (record ticks), `block_width_ticks(c)`,
+  `AdichtFile.block_widths(c)` and `index.sample_bounds(r, c)`. Whether an entry has blocks of its own is
+  `ChannelRecordInfo.own_blocks`, decided by the shape of its block index (`chartdata._on_record_blocks`); the
+  `SubBlockIndex` keeps such sub-blocks in `OwnBlocks`, and `index.any_own_blocks()` lets the hot paths skip the
+  per-record questions for every other file. `tests/test_slow_channels.py` covers the reader, `check`, `verify`, the
+  exports, `infer`, `bench` and the viewer's curves, `tests/ui/test_slow_channels_ui.py` the `MainWindow`.
 - Mac documents: calculated channels are listed with `channel_definition(c)` and
   never recomputed (Emil, 29-09-2026: not now, maybe later). Their movies are
   timed by the per-frame capture stamps of the movie's "Synchronisation track"

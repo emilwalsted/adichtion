@@ -48,19 +48,26 @@ def _record_curve(f: AdichtFile, timeline: Timeline, index: int, channel: int, l
     spt = rec.samples_per_tick(channel)
     n_samples = int(round((stop - start) * spt))
     bucket_ticks = (stop - start) / n_part
-    if coarse and ((stop - start) >= BLOCK_TICKS or (not decode and n_samples > 2 * n_part)):
+    width = rec.block_width_ticks(channel)      # BLOCK_TICKS, more for a channel with blocks of its own
+    reach = min(width, max(rec.ticks, BLOCK_TICKS))     # _reach, on numbers
+    if coarse and ((stop - start) >= reach or (not decode and n_samples > 2 * n_part)):
         # the quick picture: the summaries of the blocks decoded before, the block index for the
         # rest, nothing decoded (blocks without a stored min/max stay empty until the worker's pass)
         t, mn, mx = rec.quick_overview(channel, n_part, start, stop)
         x, y = interleave(t + b.start_s, mn, mx)
         level = "coarse"
-    elif (stop - start) >= BLOCK_TICKS and bucket_ticks >= BLOCK_TICKS / 4:
+    elif (stop - start) >= width and bucket_ticks >= width / 4:
         # a bucket a quarter block wide or more: the block index is the envelope, to the pixel
         # (the worker's pass decodes the blocks whose min/max the index lacks)
         t, mn, mx = rec.overview(channel, n_part, start, stop, coarse=True, fill=True)
         x, y = interleave(t + b.start_s, mn, mx)
         level = "envelope"
     elif n_samples <= 2 * n_part:
+        if spt < 1:
+            # a channel sampled below the tick rate: a sample beyond each end as well, so that a range between two
+            # of its samples (half a second of a 2 Hz channel) still has the line that joins them
+            pad = int(np.ceil(1 / spt)) if spt > 0 else 0
+            start, stop = max(0, start - pad), min(rec.ticks, stop + pad)
         y = rec.read(channel, start, stop)
         x = rec.time(start, stop, channel) + b.start_s
         level = "samples"
@@ -71,6 +78,14 @@ def _record_curve(f: AdichtFile, timeline: Timeline, index: int, channel: int, l
         x, y = interleave(t + b.start_s, mn, mx)
         level = "envelope"
     return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), level
+
+
+def _reach(width, ticks):
+    """The share of a record (ticks) the quick pass answers from the block index: a storage block (``width``).  A
+    channel sampled below the tick rate can have blocks wider than its record; the whole record, which then holds
+    all of that channel's blocks there, is enough (a 2 Hz channel at a 2 kHz tick fills one 16000-sample block in
+    2 h 13 min).  Short records keep the rule of the channels at the tick rate.  On arrays (per record)."""
+    return np.minimum(width, np.maximum(ticks, BLOCK_TICKS))
 
 
 def _index_curves(f: AdichtFile, timeline: Timeline, channel: int, rec: np.ndarray,
@@ -218,21 +233,26 @@ def _from_index(f: AdichtFile, timeline: Timeline, channel: int, rec: np.ndarray
     or more.  Added with the block table: a WHOLE record in one bucket (the record's own min/max, which
     is exactly what decoding it would give) in both passes, and for the quick pass in up to
     ``COARSE_WHOLE_BUCKETS`` buckets (each then shows the record's min/max, a first picture the decoded curve
-    replaces); that keeps a file of thousands of short records off the decoder in the GUI thread."""
+    replaces); that keeps a file of thousands of short records off the decoder in the GUI thread.
+    A storage block is ``BLOCK_TICKS`` wide, wider for a channel sampled below the tick rate, whose
+    blocks are its own (:meth:`AdichtFile.block_widths`); for the quick pass a whole record narrower
+    than such a block counts as one (:func:`_reach`)."""
     covered = stop - start
+    width = f.block_widths(channel)[rec]
     # a record of a couple of ticks keeps its samples (the old rule), the index only answers real envelopes
     whole = (start == 0) & (stop == timeline.block_ticks[rec]) & (covered > 2 * n_part)
     if coarse:
-        ok = (covered >= BLOCK_TICKS) | (whole & (n_part <= COARSE_WHOLE_BUCKETS))
+        width = _reach(width, timeline.block_ticks[rec])
+        ok = (covered >= width) | (whole & (n_part <= COARSE_WHOLE_BUCKETS))
     else:
-        ok = ((covered >= BLOCK_TICKS) & (covered / n_part >= BLOCK_TICKS / 4)) | (whole & (n_part == 1))
+        ok = ((covered >= width) & (covered / n_part >= width / 4)) | (whole & (n_part == 1))
     if ok.any():
         first = f.block_table(channel).first
         ok &= first[rec + 1] > first[rec]               # the channel has data in the record
     if coarse and ok.any():
         # storage blocks several pixels wide: the index would draw each block as one step, the summaries of the
         # blocks decoded before (the view's neighbours, or the whole file once it is indexed) are 32 times finer
-        fine = np.flatnonzero(ok & (covered * COARSE_SUMMARY_PX <= n_part * BLOCK_TICKS))
+        fine = np.flatnonzero(ok & (covered * COARSE_SUMMARY_PX <= n_part * width))
         if 0 < len(fine) <= COARSE_SUMMARY_RECORDS:
             for i in fine:
                 if f.summary_store(int(rec[i]), channel) is not None:
@@ -270,7 +290,7 @@ def interval_stats(f: AdichtFile, timeline: Timeline, channel: int, t0: float, t
     needs the samples, so it is only computed when the range holds at most
     ``max_decoded_blocks`` blocks (else ``mean`` is None and ``decoded`` False)."""
     sels = timeline.selections(t0, t1)
-    n_blocks = sum(int(np.ceil(s.ticks / BLOCK_TICKS)) for s in sels)
+    n_blocks = sum(int(np.ceil(s.ticks / f.records[s.record].block_width_ticks(channel))) for s in sels)
     lo, hi = np.inf, -np.inf
     total = 0.0
     count = 0

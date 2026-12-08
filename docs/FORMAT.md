@@ -200,15 +200,15 @@ One per recorded channel, in channel order, in every record:
 | int32 × 3 | 1, 0, 1 |
 | 12 bytes | zero |
 | int32 × 2 | 1, 0 |
-| int64 | tick rate (Hz) |
+| int64 | sampling rate (Hz): the record's tick rate, or the channel's own rate when it is sampled below it (§4.4) |
 | object slot | **units object** (§3.5) or a reference to one |
 | int32 | 1 |
 | object slot | v29 only: **`ChannelDataSource`** object or reference: `int32 2, tagged "ChannelDataSource", tagged XML` (§3.6) |
-| int64 | ticks in the record |
+| int64 | ticks in the record (counted at the channel's own rate for a channel below the tick rate: its number of samples) |
 | int32 | record index |
-| int32 | 16000 (block length in ticks) |
+| int32 | 16000 (block length in ticks; in the one file reported with a channel below the tick rate, that channel gave its tick count here, which was shorter: §4.4) |
 | int32 | 16000 (samples per full block for this channel) |
-| block index | `int32 n, int32 −n` (n = blocks with data) then per block the 36-byte entry below |
+| block index | `int32 n, int32 −n` (n = blocks with data: the record's, or the channel's own for a channel below the tick rate, §4.4) then per block the 36-byte entry below |
 
 Block index entry:
 
@@ -216,7 +216,7 @@ Block index entry:
 |---|---|
 | uint32 | data type tag as above |
 | int64 | 0 |
-| int32 | ticks in the block |
+| int32 | ticks in the block (at the channel's own rate for a channel below the tick rate) |
 | int32 | 0 |
 | float32 | minimum of the stored samples (counts or float32 values) |
 | float32 | maximum |
@@ -282,7 +282,10 @@ Trailer: v26 — 16 zero bytes; v29 — `int64` (≈ total raw sample bytes),
 `55 55 03 aa` (magic), then a chain of **sub-blocks**, one per
 `(record block, channel)`, block-major: block 0 → channel 1, 2, …; block 1 → …
 The §3.4 block index points at every sub-block; walking the chain gives the
-same positions (**consistent**).
+same positions (**consistent**). A channel sampled below the tick rate has
+sub-blocks of its own (§4.4); where LabChart puts them in the chain is not
+known, so the reader takes the stream order of such a file from the offsets in
+the block index.
 
 ### 4.1 Sub-block header (16 bytes)
 
@@ -337,10 +340,63 @@ artefact of the wrong sample order.
 
 ### 4.4 Sample rates
 
-All channels seen so far are sampled at the tick rate (16000 samples per
-16000-tick block, and the channel entry says so). The ADI SDK allows
-per-channel rates; the reader derives a channel's rate from
-`samples / ticks` of its sub-blocks.
+The channels of the files listed at the top are all sampled at the tick rate
+(16000 samples per 16000-tick block, and the channel entry says so); the reader
+derives the rate of such a channel from `samples / ticks` of its sub-blocks.
+
+A channel sampled **below** the tick rate is laid out differently. One such
+file is known, from a user's report (GitHub issue #1): LabChart 8 for Windows
+with a PowerLab 8/35, format v29, eight channels at 2000 Hz and eight int16
+channels at 2 Hz. The user read it as follows and compared the result with
+LabChart's own EDF export; adichtion reads it the same way (**inferred**: no
+such file has been read here):
+
+* the channel entry (§3.4) gives the channel's own rate (2) where the other
+  channels give the tick rate, and counts the record's ticks at that rate:
+  10798 in a record of 10,799,784 ticks at 2000 Hz, which is its number of
+  samples;
+* the channel has a block index of its own, shorter than the record's: one
+  entry of 10798 ticks where the record has 675 blocks, and the block length
+  field holds the tick count, being shorter than 16000. That such a channel
+  fills blocks of up to 16000 of its own samples is the reporter's inference
+  from the "samples per full block" field (16000): no channel of the file had
+  more than 16000 samples in a record, so none had a second block;
+* each block index entry counts ticks at the channel's rate and points at a
+  sub-block that holds exactly that many samples.
+
+The reader reads a channel entry on blocks of its own when its rate differs
+from the record's tick rate and its block index does not have the record's
+shape (one entry per block of the record, with the record's ticks in all of
+them together or in each). An entry with that shape is read on the record's
+blocks whatever its rate says, as before the field was read: a channel with
+blocks of its own can have that shape only in a very short record (of one tick
+when its rate is at most half the tick rate), and a damaged rate field reads as
+before. Blocks of its own must fit the record: a
+rate between 0 and the tick rate, no more ticks than
+`ceil(record ticks × rate / tick rate)` (the samples at `k × tick rate / rate`
+inside the record), no entry below 0 ticks and entries that add up to the
+channel's tick count, else `ChartDataError`. An entry of 0 ticks holds no
+sample and is dropped, as an empty block of the record is (§3.3). At opening
+every such block must hold exactly the samples its entry counts (§9.2).
+
+Sample *k* of such a channel is taken to be at tick `k × tick rate / rate`, as
+in a LabChart for Mac document (`MAC_FORMAT.md` §4), so the samples before tick
+*t* number `ceil(t × rate / tick rate)`, never more than are stored. The channel
+can end a few samples short of the record (10798 where 10800 would fit: the
+last at tick 10,797,000 of 10,799,784): up-sampled to the tick rate
+(`Record.read_ticks`, an export with channels at both rates) its last value is
+held to the end of the record, which is adichtion's choice (LabChart's own
+export of such a channel has not been seen). A record in which such a channel
+stores no sample at all reads as empty, and up-sampled as NaN. Up-sampling
+needs the tick rate to be a whole multiple of the channel's rate: `read_ticks`
+refuses another rate, and an export that would need it tells the user to
+export that channel on its own.
+
+The scan of §3, the fallback for a Map stream that does not follow the
+grammar, knows no channel rates. It refuses such a file when the sub-blocks do
+not divide evenly over the record blocks it finds (as with the reported file:
+83,392 sub-blocks over none), but where they happen to divide it can read the
+sample data wrongly without noticing (§9.2).
 
 ### 4.5 Calculated channels
 
@@ -426,7 +482,12 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   indirectly.
 * Whether the 16-bit tick field of comments limits blocks to < 32768 ticks (all
   files seen use 16000-tick blocks).
-* Channels sampled below the tick rate have not been seen.
+* Channels sampled below the tick rate (§4.4) are known from one user's
+  report only. Where LabChart puts their blocks in the `Blocks_0` chain, how a
+  channel with more than 16000 samples in a record is split into blocks (no
+  such channel has been seen), the alignment of their samples to the ticks and
+  how many samples LabChart stores at the end of a record have not been
+  checked against a file here.
 * The `IncMap` stream (empty in all files) and the settings streams of v29
   files (display scales, hardware channel map, Data Pad) are not read. A v29
   file with calculated channels has not been seen; when one turns up,
@@ -462,6 +523,14 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   folders (except the `.tmp` one), `stop − start` tracks the record
   durations, `offset − (start − video_start)` is constant (0.17 s) and is the
   camera delay measured before the recording, per the author of the files.
+* **Channels below the tick rate**: one file, described by the user who
+  reported it (GitHub issue #1), who read it in this layout and found every
+  channel's sample count equal to LabChart's EDF export and its values equal
+  up to the export's rounding. Here only synthetic round trips, with the
+  blocks of their own in two places of the chain
+  (`synth.write_synthetic(slow_placement=)`: after the record block in which
+  they fill up, or before the record's first block; `tests/test_slow_channels.py`),
+  and the fuzzing of §9.1.
 * **Calculated channels**: on the longest record of each of the eleven 2016
   files, every float32 channel is reproduced from the other channels by a
   standard calculation, exactly or within half a count of the raw inputs
@@ -483,7 +552,8 @@ still opens may give wrong sample values (the damage was not detectable from
 the file's own structure); `adichtion check` finds those through the stored
 min/max (§3.3). This is tested, not assumed: `tests/test_fuzz.py` mutates
 synthetic documents of every layout (v29, v26, the legacy layout, a fragmented
-container and a LabChart for Mac document) with bit flips, truncation, zeroed
+container, a file with channels below the tick rate and a LabChart for Mac
+document) with bit flips, truncation, zeroed
 and 0xFF runs, swapped runs and extreme values in header and length fields,
 reads every channel of every record and the block min/max, and requires the
 result within 20 s and 256 MiB of allocation. The quick run (150 cases plus
@@ -498,8 +568,11 @@ fixed sweeps) is part of `pytest -q`; `--runslow` adds 3000 random cases.
 | directory: a table entry outside the file | ignored: the entry is not a table (as before) | |
 | `Map`/`Blocks_0` missing from the directory | `AdichtFile` | `AdichtFormatError` |
 | Map stream grammar | `parse_chart_data` (falls back to the scan of §3 where the grammar fails) | `ChartDataError` |
+| a channel below the tick rate whose rate, tick count or block index does not fit its record (§4.4) | `parse_chart_data` | `ChartDataError` |
 | block index points outside `Blocks_0` or at no sub-block header (`n`, `−n`) | `AdichtFile` at opening | `BlocksFormatError` |
 | a sub-block's sample count is negative or does not fit its block's ticks | `AdichtFile` and `SubBlockIndex` at opening | `BlocksFormatError` |
+| a block of a channel below the tick rate holding another number of samples than its block index entry counts | `SubBlockIndex` at opening | `BlocksFormatError` |
+| a file with channels below the tick rate whose Map stream the grammar cannot read (§4.4) | the scan: sub-blocks that do not divide over the record blocks | `BlocksFormatError`; where they divide, not always detected: the samples can be read wrongly |
 | a packed body too small for its sample count (PackBits expands at most 2 bytes into 129) | decoding the block, before allocating | `BlocksFormatError` |
 | bit planes or an unpacked body too short for the sample count | decoding the block | `BlocksFormatError` |
 | a body whose PackBits stream is short but whose planes still fit | not detected: the missing planes read as zero; `check` sees the min/max differ | |
@@ -524,7 +597,8 @@ that cannot be walked at all counts as `DAMAGED`. For
 `DAMAGED` it prints what is wrong, the part of the file (container, Map stream,
 sample data, LabChart for Mac structure) and, when the file cannot be opened,
 for every record how many of its blocks read in every channel and where the
-first unreadable one starts, for example:
+first unreadable one starts (a block of a channel below the tick rate that
+does not read makes every record block it overlaps unreadable), for example:
 
     DAMAGED: the file cannot be opened: block index of record 1 channel 1 block 2 points at offset 94332, which holds no sub-block header
       where: the sample data (the Blocks_0 stream)
@@ -570,3 +644,10 @@ envelopes of the decoded blocks (`ui/lod.py`); the exported data is always the
 decoded samples. A container whose `Blocks_0` stream is not one contiguous
 run of clusters (fragmented, §1.3; not seen in a real file) is copied into
 memory instead, and then costs its full size.
+
+In a file whose channels are all sampled below the tick rate no sample data
+counts the record's ticks, so a record's tick count is limited only by its
+block list (§3.3: at most 16000 ticks per 16-byte entry). Reading such a
+channel costs memory for its own samples only, but a table that up-samples it
+to the tick rate (an export of channels at two rates below it) takes 8 bytes
+per tick for the time and for every channel.

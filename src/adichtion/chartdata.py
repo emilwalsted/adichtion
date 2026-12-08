@@ -250,10 +250,12 @@ def _parse_channel_entry(c: _Cursor, record: RecordInfo, n_data_blocks: int, obj
     block_ticks = c.i32()
     samples_per_block = c.i32()
     nb = c.counted("channel block index")
-    if nb != n_data_blocks:
+    off_rate = rate != record.tick_rate_hz
+    if not off_rate and nb != n_data_blocks:
         raise ChartDataError(f"channel {channel} of record {record.index}: block index has {nb} entries, "
                              f"the record {n_data_blocks} blocks")
     blocks: list[ChannelBlock] = []
+    first_entry = c.o                        # the entries are 36 bytes each
     for _ in range(nb):
         btag = c.u32()
         c.i64()                              # 0
@@ -265,10 +267,36 @@ def _parse_channel_entry(c: _Cursor, record: RecordInfo, n_data_blocks: int, obj
             raise ChartDataError(f"block index entry of channel {channel} at {c.o - 36} is malformed")
         blocks.append(ChannelBlock(ticks=n_ticks, min=mn, max=mx, offset=offset,
                                    dtype="float32" if btag & 0x2 else "int16"))
+    # A channel sampled below the record's tick rate counts ticks at its own rate and fills blocks of its own
+    # (docs/FORMAT.md §4.4), so its block index does not have the record's shape.  An entry that has it is read
+    # on the record's blocks whatever its rate field says, as before that field was read (a damaged one included).
+    own = off_rate and not _on_record_blocks(ticks, blocks, record, n_data_blocks)
+    if own:
+        if not 0 < rate < record.tick_rate_hz or not 0 <= ticks <= -(-record.ticks * rate // int(record.tick_rate_hz)):
+            # at most the samples at k * tick_rate / rate inside the record
+            raise ChartDataError(f"channel {channel} of record {record.index}: {ticks} ticks at {rate} Hz do not fit "
+                                 f"a record of {record.ticks} ticks at {record.tick_rate_hz:g} Hz")
+        negative = next((i for i, b in enumerate(blocks) if b.ticks < 0), None)
+        if negative is not None:
+            raise ChartDataError(f"block index entry of channel {channel} at {first_entry + 36 * negative} is malformed")
+        if sum(b.ticks for b in blocks) != ticks:
+            raise ChartDataError(f"channel {channel} of record {record.index}: its blocks cover "
+                                 f"{sum(b.ticks for b in blocks)} of its {ticks} ticks")
+        blocks = [b for b in blocks if b.ticks > 0]     # an empty block holds no sample, as an empty block of the record
     return ChannelRecordInfo(channel=channel, record=record.index, dtype=dtype, tick_rate_hz=float(rate),
                              ticks=ticks, block_ticks=block_ticks, samples_per_block=samples_per_block,
                              units=units, units_ref=units_ref, setup=setup, setup_ref=setup_ref,
-                             blocks=blocks, entry_version=version, stream_offset=start)
+                             blocks=blocks, entry_version=version, stream_offset=start, own_blocks=own)
+
+
+def _on_record_blocks(ticks: int, blocks: list[ChannelBlock], record: RecordInfo, n_data_blocks: int) -> bool:
+    """Whether a channel entry's block index has the record's shape: one entry per block of the record, and
+    the record's ticks counted in all of them or in each.  A channel with blocks of its own can have that
+    shape only in a very short record (of one tick when its rate is at most half the tick rate: its samples number
+    at most ``ceil(ticks * rate / tick_rate)``)."""
+    if len(blocks) != n_data_blocks:
+        return False
+    return ticks == record.ticks or [b.ticks for b in blocks] == [b.ticks for b in record.blocks if b.ticks > 0]
 
 
 def _parse_block_list_at(c: _Cursor, record: RecordInfo) -> tuple[list[BlockInfo], list[Comment]]:

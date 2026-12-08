@@ -101,7 +101,7 @@ class BlockInfo:
 class ChannelBlock:
     """One entry of the per-channel block index kept in the Map stream."""
 
-    ticks: int          # ticks covered by the block
+    ticks: int          # ticks covered by the block (samples, for a channel with blocks of its own)
     min: float          # of the stored samples (counts or float32 values)
     max: float
     offset: int         # byte offset of the sub-block header in the Blocks_0 stream
@@ -110,14 +110,17 @@ class ChannelBlock:
 
 @dataclass
 class ChannelRecordInfo:
-    """What the Map stream says about one channel within one record."""
+    """What the Map stream says about one channel within one record.  A ``.adicht`` channel sampled
+    below the tick rate has blocks of its own (``own_blocks``, docs/FORMAT.md §4.4): its rate is its
+    own, and ``ticks``, ``block_ticks`` and ``blocks[].ticks`` count its own samples.  Everywhere else
+    they count the record's ticks (a LabChart for Mac document's channels always do)."""
 
     channel: int
     record: int
     dtype: str                          # "int16" or "float32"
-    tick_rate_hz: float
+    tick_rate_hz: float                 # the entry's rate field (used for blocks of its own only)
     ticks: int
-    block_ticks: int                    # nominal block length (16000)
+    block_ticks: int                    # nominal block length (16000; FORMAT.md §3.4 for blocks of its own)
     samples_per_block: int              # samples per full block for this channel
     units: Optional[UnitsConversion]    # resolved (own object or the referenced one)
     units_ref: int                      # object id of the units object (0 = none)
@@ -126,6 +129,7 @@ class ChannelRecordInfo:
     blocks: list[ChannelBlock] = field(default_factory=list)
     entry_version: int = 0
     stream_offset: int = -1
+    own_blocks: bool = False            # sampled below the tick rate, in blocks of its own
 
 
 @dataclass

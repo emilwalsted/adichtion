@@ -422,17 +422,29 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
     if stop - start < 100:
         return []
     y_stored = rec.read_raw(channel, start, stop).astype(np.float64)
+    if len(y_stored) < 100:                 # also a channel without stored samples
+        return []
+    # a channel not stored at every tick (a .adicht channel sampled below the tick rate, docs/FORMAT.md §4.4,
+    # or a Mac document's channel kept every n-th tick) is compared at its own rate; the tests that take a
+    # tick for a sample (spirometry flow, moving RMS) are left out for it
+    own = rec.samples_per_tick(channel) != 1.0
     y = rec.convert(channel, y_stored)
     q = _quantisation(rec, channel, y_stored)
     tol = 8 * q
     names = {c: f"Ch{c + 1}" for c in range(n_ch)}
-    others = [c for c in (sources if sources is not None else range(n_ch)) if c != channel]
+    # a calculation goes sample for sample: a source must be stored at the target's rate, with as many
+    # samples in the range (channels below the tick rate count their own, docs/FORMAT.md §4.4)
+    spt = rec.samples_per_tick(channel)
+    others = [c for c in (sources if sources is not None else range(n_ch))
+              if c != channel and f.has_data(c) and rec.samples_per_tick(c) == spt]
     phys = {c: rec.read(c, start, stop) for c in others}
+    others = [c for c in others if len(phys[c]) == len(y)]
+    phys = {c: phys[c] for c in others}
     is_raw = {c: f.index.channel_dtype(c) == "int16" for c in others}
     raw_lsb = {c: (_phys_scale(rec, c) if is_raw[c] else 0.0) for c in others}
-    fitter = _Fitter(y, max(1, (stop - start) // 25_000))
+    fitter = _Fitter(y, max(1, (len(y) if own else stop - start) // 25_000))
     hyps: list[Hypothesis] = []
-    dt = 1.0 / rec.tick_rate_hz
+    dt = 1.0 / (rec.sample_rate_hz(channel) if own else rec.tick_rate_hz)     # own: its sample interval
 
     # -- integral of another channel (reset at record start), plain or with spirometry volume correction --
     if start == 0 and abs(y[0]) <= max(tol, 1e-3 * np.abs(y).max()):
@@ -463,7 +475,7 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
             (a, b), err = fitter.snap([x], coef, 1.05 * abs(coef[0]) * raw_lsb[c])
             hyps.append(Hypothesis("copy", _lin_desc([(a, names[c])], b, 0.0), err, tol, (c + 1,), {"a": a, "b": b},
                                    err / (abs(a) * raw_lsb[c]), note="the calculation used a finer version of the source than the stored counts"))
-        elif is_raw[c]:
+        elif is_raw[c] and not own:
             h = _fit_spiro_flow(rec, channel, c, start, stop, y, tol)
             if h is not None:
                 hyps.append(h)
@@ -527,7 +539,7 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
                                    (c1 + 1, c2 + 1), {"a": a, "b": b, "c": k}, lsb_err, note=note))
 
     # -- moving RMS of a raw channel ------------------------------------------------------
-    if y.min() >= 0:
+    if y.min() >= 0 and not own:
         for c in others:
             if not is_raw[c]:
                 continue
@@ -547,6 +559,6 @@ def infer_record(rec: Record, channels: Optional[Sequence[int]] = None, start: i
                  only_float: bool = True) -> dict[int, list[Hypothesis]]:
     """Run :func:`infer_channel` for every calculated (float32) channel of a record."""
     f = rec.file
-    targets = list(channels) if channels is not None else [c for c in range(f.n_channels)
-                                                           if not only_float or f.index.channel_dtype(c) == "float32"]
+    targets = list(channels) if channels is not None else [c for c in range(f.n_channels) if f.has_data(c) and
+                                                           (not only_float or f.index.channel_dtype(c) == "float32")]
     return {c: infer_channel(rec, c, start, length) for c in targets}

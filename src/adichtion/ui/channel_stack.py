@@ -150,6 +150,25 @@ class ChannelViewBox(pg.ViewBox):
         return float(self.width()) / max(x1 - x0, 1e-9)
 
 
+def _line_heights(x: np.ndarray, y: np.ndarray, at: tuple[float, ...]) -> list[float]:
+    """The height of the line drawn through ``(x, y)`` at each position of ``at`` that lies strictly between two
+    neighbouring points of it.  The points are in order of x, and the line breaks at a NaN (between records), as
+    ``connect="finite"`` draws it."""
+    out: list[float] = []
+    idx = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+    if len(idx) < 2:
+        return out
+    xf = x[idx]
+    if np.any(np.diff(xf) < 0):
+        return out
+    for xv in at:
+        j = int(np.searchsorted(xf, xv, side="right"))
+        if 0 < j < len(idx) and idx[j] == idx[j - 1] + 1 and xf[j - 1] < xv:
+            a, b = idx[j - 1], idx[j]
+            out.append(float(y[a] + (y[b] - y[a]) * (xv - x[a]) / (x[b] - x[a])))
+    return out
+
+
 class ChannelPlotWidget(pg.PlotWidget):
     """A PlotWidget whose sideways wheel (a trackpad swipe, a tilt wheel) pans the time axis."""
 
@@ -476,15 +495,21 @@ class ChannelPlot(QWidget):
         self.coarse_key = None
 
     def visible_y_range(self) -> Optional[tuple[float, float]]:
-        """Min/max of what is drawn (the curve and the quick strip beside it) inside the current x range."""
+        """Min/max of what is drawn (the curve and the quick strip beside it) inside the current x range.  With
+        fewer than two points of a curve inside it (a view between two samples of a channel sampled below the
+        tick rate, whose curve then joins the samples beyond the view's ends), the line's height at each end of
+        the view counts as well."""
         x0, x1 = self.vb.viewRange()[0]
         lo, hi = np.inf, -np.inf
         for x, y in ((self._curve_x, self._curve_y), (self._edge_x, self._edge_y)):
             if not len(x):
                 continue
             m = (x >= x0) & (x <= x1) & np.isfinite(y)
-            if m.any():
-                lo, hi = min(lo, float(y[m].min())), max(hi, float(y[m].max()))
+            vals = [float(v) for v in y[m]] if m.sum() < 2 else [float(y[m].min()), float(y[m].max())]
+            if len(vals) < 2:
+                vals += _line_heights(x, y, (x0, x1))
+            if vals:
+                lo, hi = min(lo, min(vals)), max(hi, max(vals))
         return (lo, hi) if np.isfinite(lo) else None
 
     # -- y zoom -----------------------------------------------------------------------

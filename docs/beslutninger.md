@@ -2,6 +2,83 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2026-12-08 — Channels sampled below the tick rate are read through blocks of their own
+
+A user's LabChart 8 for Windows file (v29, eight channels at 2000 Hz and eight int16 channels at 2 Hz; GitHub issue #1)
+did not open in 1.1.0. A 2 Hz channel counts ticks at its own rate and fills blocks of up to 16000 of its own samples,
+so its block index had one entry where the record has 675 blocks; the parser refused that, and the scan it fell back
+to could not divide the sub-blocks over the records either (docs/FORMAT.md §4.4).
+
+- **Each channel is read through its own block index.** A channel entry whose rate field differs from the record's
+  tick rate is read on blocks of its own (`ChannelRecordInfo.own_blocks`) unless its block index has the record's
+  shape (an entry per record block, the record's ticks in all of them or in each); an entry with that shape is read
+  on the record's blocks, as before the rate field was read, so a file 1.1.0 read with an odd or damaged rate field
+  reads as it did. Blocks of their own must fit the record (FORMAT.md §4.4), and an entry of 0 ticks is dropped like
+  an empty record block. `SubBlockIndex` keeps the sub-blocks per channel (`OwnBlocks` for the channels with blocks
+  of their own, every sub-block numbered by its place in the stream) and checks that every block of its own holds the
+  samples the index counts. Above layer 3 nothing may assume a channel's blocks are the record's: a block number
+  passed to `decode_block` is the channel's own: `Record.n_blocks` counts them, `block_spans` and
+  `block_width_ticks` give them in record ticks, and `index.sample_bounds` in the channel's samples.
+- **Files with every channel at the tick rate read exactly as before,** stream order and sub-block numbers included:
+  the synthetic writer's existing documents are byte-identical, and a dump of everything the API returns for 28
+  synthetic `.adicht` files of every layout (v26, v29 and legacy, scanned, fragmented and unpacked, rates from 1 Hz to
+  40 kHz) is identical to 1.1.0's but for the new `own_blocks` field; for two LabChart for Mac documents it differs
+  only where the viewer and `infer` entries below say. The existing tests pass; two gained a case (the fuzzing a base
+  with slow channels, the viewer's oracle the padding below). The gated integration tests on the real recordings
+  check this before the next release.
+- **Sample k is at tick k × tick rate / rate,** as in a LabChart for Mac document, and the channel ends where its
+  stored samples end. Considered and rejected: centring each sample in its interval, or spreading the stored samples
+  over the whole record; nothing supports either, while the Mac rule is verified for the Mac format. Inferred until a
+  file with a LabChart text export of such a channel turns up: the reporter's comparison with LabChart's EDF export
+  checks the samples, not the ticks they belong to.
+- **A channel below the tick rate in a record of a single block reads by the same rule.** 1.1.0 took its block index
+  for the record's (one entry each) and refused it when its samples did not divide the block's ticks; otherwise it
+  took the channel's rate from its samples per tick and rounded where they fall. A channel that ends early therefore
+  read too slow (a 2 Hz channel with 8 samples in 10,000 ticks at 2 kHz read at 1.6 Hz), and one that does not placed
+  its samples by `round(tick × rate / tick rate)`. Now the rate is the entry's and the samples before a tick are
+  `ceil(tick × rate / tick rate)`, as for every channel with blocks of its own. Deliberate: one layout, one rule.
+- **Up-sampling holds the last sample to the end of the record** (`Record.read_ticks`, a table at the tick rate),
+  adichtion's choice: LabChart's own export of such a channel has not been seen. Such a channel can end a few samples
+  before the record (10798 where 10800 would fit), and a tick after the last sample's interval raised an error before;
+  a Mac document's decimated channels always reach the end, so they read as before. A record without a single sample
+  of the channel up-samples to NaN.
+- **`read_ticks` up-samples 2^20 ticks at a time,** so its temporaries stay near 100 MB however long the range (the
+  result itself takes 8 bytes per tick); the result is byte-identical to the one-pass version.
+- **A channel whose rate the tick rate is not a whole multiple of is not up-sampled:** `read_ticks` raises, and the
+  export's notice (`export.upsampling_notice`, in the CLI, the dialog and the status bar) tells the user to export
+  that channel on its own instead of announcing an up-sampling that would fail.
+- **A table of channels at one rate below the tick rate runs to the longest of them;** a channel that stores fewer
+  samples ends in NaN, and a comment after the last row (in the last sample's interval, or after the last sample a
+  channel stores) goes on the last row. Tables with channels at the tick rate are up-sampled as before. The comment
+  rule also changes exports of a LabChart for Mac document's decimated channels on their own: 1.1.0 dropped such a
+  comment, inside the selection though it was. Deliberate: an export never loses a comment of its interval.
+- **`adichtion verify` compares the table the export would have** (`export.table_plan`): the channels' own rate, or a
+  row per tick with the slower channels up-sampled. It read every channel at the first channel's rate before, which
+  cannot match an export of channels at two rates. A NaN cell (no sample: a record without one, or a channel that
+  ends before another at its rate) must be NaN on both sides, and a table that would up-sample a rate the tick rate
+  is not a whole multiple of is refused with a message. `adichtion bench --export` leaves such a channel out of its
+  table (`export.can_upsample`).
+- **The viewer measures a channel in its own blocks.** A block of a 2 Hz channel at a 2 kHz tick spans 8000 s: the
+  envelope level needs a view and a bucket of that width (`Record.block_width_ticks`), the quick pass answers a whole
+  record narrower than such a block from the block index (`ui/lod.py` `_reach`; short records keep the tick-rate rule),
+  and a view between two of its samples reads one sample beyond each end, so that the line joining them is drawn, and
+  *Zoom to fit* fits that line (`ChannelPlot.visible_y_range` takes its height at the view's ends). Both hold for every
+  channel not stored at every tick, a LabChart for Mac document's decimated channels included: their curves in such
+  views gain those points, and the extra sample can decode a neighbouring block, whose summary a later quick picture
+  then uses (the data read is unchanged). The decoded envelope of a channel that ends early keeps its times:
+  `Record.overview` ends at the last sample, not at the end of the record.
+- **`adichtion infer` compares a channel only with channels stored at its rate and with as many samples,** and for a
+  channel not stored at every tick it leaves out the two tests that take a tick for a sample (Spirometry Flow, moving
+  RMS) and integrates over its own sample interval. A file with mixed rates made the fits fail on arrays of unequal
+  length. A LabChart for Mac document's channels kept every n-th tick go by the same rule.
+- **The scan fallback stays as it is.** It knows no channel rates: it refuses a file whose sub-blocks do not divide
+  over the record blocks it finds (the reported file: over none), and where they happen to divide it can read the
+  samples wrongly (FORMAT.md §9.2). Teaching it the layout would be a guess on top of a guess, for a file whose Map
+  stream the grammar could not read anyway.
+- **In a file whose channels are all below the tick rate a record's tick count is tied to no sample data**, only to
+  its block list (FORMAT.md §9.4), so a table that up-samples such a record can be large. Accepted: the reader itself
+  returns only stored samples, and the fuzzing property (FORMAT.md §9.1) holds.
+
 ## 2026-11-16 — 1.0.1 is 1.0.0 plus the PySide6 exclusion, released from a branch off v1.0.0
 
 PySide6 6.12.0, still the newest PySide6 on 2026-11-16, aborts the viewer on Python 3.10 and 3.11 (2026-10-16 below),

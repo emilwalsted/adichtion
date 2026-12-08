@@ -40,7 +40,8 @@ from adichtion.chartdata import ChartDataError  # noqa: E402
 from adichtion.macchart import MacChartError  # noqa: E402
 from adichtion.macdoc import MacFormatError  # noqa: E402
 from adichtion.qtmovie import MovieError  # noqa: E402
-from adichtion.synth import SynthMacChannel, SynthMacRecord, write_mac_document, write_synthetic  # noqa: E402
+from adichtion.synth import (SynthChannel, SynthMacChannel, SynthMacRecord, SynthRecord,  # noqa: E402
+                             write_mac_document, write_synthetic)
 from adichtion.video import VideoStreamError  # noqa: E402
 
 TIME_LIMIT_S = 20.0             # one damaged file; an undamaged one reads in well under a second
@@ -50,7 +51,7 @@ MEMORY_LIMIT = 256 * 1024 ** 2  # peak Python/numpy allocation while reading one
 @functools.lru_cache(maxsize=None)
 def bases() -> dict[str, bytes]:
     """The undamaged documents, once per session: the three .adicht layouts, a fragmented
-    container and a LabChart for Mac document."""
+    container, a file with channels below the tick rate and a LabChart for Mac document."""
     folder = tempfile.mkdtemp(prefix="adichtion-fuzz-")
     channels, records = make_document()
     out = {}
@@ -60,6 +61,23 @@ def bases() -> dict[str, bytes]:
         write_synthetic(path, channels, records, **kw)
         with open(path, "rb") as fh:
             out[name] = fh.read()
+    # channels below the tick rate, with blocks of their own (docs/FORMAT.md §4.4): three such blocks of the
+    # 500 Hz channel in the first record, which ends two samples short, as does the 4 Hz channel in the second
+    # (over 200 kB, so the truncation sweep takes every 997th byte of it)
+    rng = np.random.default_rng(13)
+    schannels = [SynthChannel("Fast"), SynthChannel("Slow", rate_hz=500), SynthChannel("Calc", "float32"),
+                 SynthChannel("Slower", rate_hz=4)]
+    srecords = []
+    for ticks, slow, slower in ((96000, 47998, 384), (5000, 2500, 18)):
+        r = SynthRecord(ticks, comments=[(ticks // 3, -1, "c")])
+        fast = np.cumsum(rng.integers(-5, 6, ticks))
+        r.data = {0: fast, 1: np.cumsum(rng.integers(-5, 6, slow)), 2: (fast * 0.25).astype(np.float32),
+                  3: np.cumsum(rng.integers(-5, 6, slower))}
+        srecords.append(r)
+    path = os.path.join(folder, "slow.adicht")
+    write_synthetic(path, schannels, srecords, tick_rate=1000, slow_placement="record_start")
+    with open(path, "rb") as fh:
+        out["slow"] = fh.read()
     rng = np.random.default_rng(11)
     mch = [SynthMacChannel("EMG", 1, "V", 2.048),
            SynthMacChannel("Pdi", 0, calculation="Arithmetic", expression="Ch3-Ch1"),

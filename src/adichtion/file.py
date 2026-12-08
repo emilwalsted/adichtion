@@ -16,7 +16,8 @@
 Design notes for the UI layer:
 
 * opening a file parses only metadata (a few ms even for 300 MB files); sample
-  data are decoded per 16000-tick block on demand and kept in an LRU cache;
+  data are decoded per storage block on demand (16000 ticks; 16000 of its own
+  samples for a channel sampled below the tick rate) and kept in an LRU cache;
 * random access is O(1) blocks: every block is self-contained;
 * :meth:`Record.block_envelope` (no decoding) and :meth:`Record.overview`
   return min/max envelopes suitable for drawing a whole record at screen
@@ -37,7 +38,7 @@ from typing import Optional
 import numpy as np
 
 from .blocks import (BLOCK_TICKS, FLAG_32BIT, FLAG_PACKED, FLAG_UNPACKED, HEADER_SIZE, BlocksFormatError,
-                     SubBlock, SubBlockIndex, decode_subblock, iter_subblocks)
+                     OwnBlocks, SubBlock, SubBlockIndex, decode_subblock, iter_subblocks)
 from .chartdata import parse_chart_data
 from .container import AdichtContainer, AdichtFormatError
 from .decimate import minmax_envelope, upsample_like_labchart
@@ -87,6 +88,9 @@ def _zero_copy_wanted(size: int, requested: Optional[bool]) -> bool:
         return False
     return size >= ZERO_COPY_MIN_BYTES
 
+
+#: Ticks ``Record.read_ticks`` up-samples at a time (the temporaries of one stretch: about 100 MB).
+UPSAMPLE_CHUNK_TICKS = 1 << 20
 
 #: Buckets of the min/max summary kept for every decoded block (a block of 16000 ticks then
 #: gets one bucket per 500 ticks).  A detail pass whose pixel buckets are at least that wide
@@ -223,24 +227,41 @@ class _ChannelSummaries:
         return True
 
 
-def _subblocks_from_map(blocks: bytes | memoryview, chart: ChartData) -> list[SubBlock]:
-    """Build the sub-block list from the Map stream's block index (one header
-    read per sub-block, no walk of the chain).  Order: record, block, channel."""
-    out: list[SubBlock] = []
+def _subblocks_from_map(blocks: bytes | memoryview, chart: ChartData) -> tuple[list[SubBlock], dict[tuple[int, int], OwnBlocks]]:
+    """The sub-blocks the Map stream's block index points at (one header read per sub-block, no walk of the
+    chain), for :class:`SubBlockIndex`: those of the channels on the record's blocks in the order record,
+    block, channel, and by ``(record, channel)`` the blocks of the channels sampled below the tick rate, which
+    have blocks of their own (FORMAT.md §4.4) and are numbered after the others."""
+    grid: list[SubBlock] = []
+    own: dict[tuple[int, int], OwnBlocks] = {}
     view = memoryview(blocks)
     try:        # release the view even when the index is bad: it may be a window on the file's mapping
-        _fill_subblocks_from_map(view, chart, out)
+        _fill_subblocks_from_map(view, chart, grid, own)
     finally:
         view.release()
-    return out
+    return grid, own
 
 
-def _fill_subblocks_from_map(view: memoryview, chart: ChartData, out: list[SubBlock]) -> None:
+def _fill_subblocks_from_map(view: memoryview, chart: ChartData, grid: list[SubBlock],
+                             own: dict[tuple[int, int], OwnBlocks]) -> None:
+    slow = []                                   # (record, entry) of the channels with blocks of their own
     for rec in chart.records:
+        channels = [ch for ch in rec.channels if not ch.own_blocks]
+        if len(channels) < len(rec.channels):
+            slow += [(rec, ch) for ch in rec.channels if ch.own_blocks]
         for b in range(len(rec.blocks)):
-            for ch in rec.channels:
-                out.append(subblock_at(view, ch.blocks[b].offset, len(out),
-                                       f"block index of record {rec.index + 1} channel {ch.channel + 1} block {b + 1}"))
+            for ch in channels:
+                grid.append(subblock_at(view, ch.blocks[b].offset, len(grid),
+                                        f"block index of record {rec.index + 1} channel {ch.channel + 1} block {b + 1}"))
+    n = len(grid)
+    for rec, ch in slow:
+        subs = []
+        for b, blk in enumerate(ch.blocks):
+            subs.append(subblock_at(view, blk.offset, n,
+                                    f"block index of record {rec.index + 1} channel {ch.channel + 1} block {b + 1}"))
+            n += 1
+        own[(rec.index, ch.channel)] = OwnBlocks(tuple(subs), tuple(blk.ticks for blk in ch.blocks),
+                                                 (int(ch.tick_rate_hz), int(rec.tick_rate_hz)))
 
 
 def subblock_at(view: memoryview, off: int, index: int = 0, what: str = "block index") -> SubBlock:
@@ -301,6 +322,7 @@ class AdichtFile:
         self._envelopes: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._envelope_gen = 0          # bumped whenever a filled min/max is remembered or forgotten
         self._tables: dict[int, ChannelBlockTable] = {}
+        self._widths: dict[int, np.ndarray] = {}
         if is_mac_document(self.path):
             self.kind = "mac"
             with open(self.path, "rb") as fh:
@@ -332,13 +354,14 @@ class AdichtFile:
                     if _zero_copy_wanted(len(self._container.data), zero_copy) else None)
             self.zero_copy = view is not None       # None: not wanted, or no contiguous run: copy
             self._blocks: bytes | memoryview = view if view is not None else self._container.read_stream(self._blocks_entry)
-            if self.chart.parse_mode == "sequential":
-                subblocks = _subblocks_from_map(self._blocks, self.chart)
-            else:
-                subblocks = list(iter_subblocks(self._blocks))
+            blocks_per_record = [[b.ticks for b in r.blocks] for r in self.chart.records]
             dtypes = [c.dtype for c in self.chart.records[0].channels] if self.chart.records else None
-            self.index = SubBlockIndex(subblocks, [[b.ticks for b in r.blocks] for r in self.chart.records],
-                                       dtypes or None)
+            if self.chart.parse_mode == "sequential":
+                grid, own = _subblocks_from_map(self._blocks, self.chart)
+                self.index = SubBlockIndex(grid, blocks_per_record, dtypes or None, own=own,
+                                           n_channels=self.chart.n_channels)
+            else:
+                self.index = SubBlockIndex(list(iter_subblocks(self._blocks)), blocks_per_record, dtypes or None)
             if self.chart.parse_mode == "sequential" and self.index.n_channels != self.chart.n_channels:
                 raise AdichtFormatError(f"{self.index.n_channels} channels of sample data for "
                                         f"{self.chart.n_channels} channel entries")
@@ -586,16 +609,13 @@ class AdichtFile:
         store = self._summaries.get(key)
         if store is not None or not create:
             return store
-        rec = self.records[record]
         cr = self.channel_record(record, channel)
         if cr is None or cr.dtype == "none" or not self.index.has_data(channel):
             return None
         with self._summaries_lock:
             store = self._summaries.get(key)
             if store is None:
-                ticks = np.cumsum([0] + rec.block_ticks)
-                bounds = np.array([rec.tick_to_sample(int(t), channel) for t in ticks], dtype=np.int64)
-                store = self._summaries[key] = _ChannelSummaries(bounds)
+                store = self._summaries[key] = _ChannelSummaries(self.index.sample_bounds(record, channel))
         return store
 
     # -- consistency checks (for tests and the "verify" command) ----------------------
@@ -650,6 +670,7 @@ class AdichtFile:
         maxs: list[float] = []
         unit_of = np.zeros(n, dtype=np.int64)
         groups: dict[object, int] = {}
+        own_rows: list[int] = []                # the records in which the channel has blocks of its own
         for r in range(n):
             cr = self.channel_record(r, channel)
             if cr is None or cr.dtype == "none" or not cr.blocks:
@@ -660,6 +681,8 @@ class AdichtFile:
             mins.extend([b.min for b in bl])
             maxs.extend([b.max for b in bl])
             unit_of[r] = groups.setdefault(id(cr.units), len(groups)) + 1      # 0 = no data
+            if cr.own_blocks:
+                own_rows.append(r)
         first = np.concatenate([[0], np.cumsum(counts)])
         mn = np.array(mins, dtype=np.float64)
         mx = np.array(maxs, dtype=np.float64)
@@ -674,6 +697,15 @@ class AdichtFile:
         tk = np.array(ticks, dtype=np.int64)
         before = np.cumsum(tk) - tk
         tick0 = (before - before[first[record]]).astype(np.float64) if len(tk) else np.zeros(0)
+        tick1 = tick0 + tk
+        if own_rows:        # a channel below the tick rate counts its blocks in its own ticks (FORMAT.md §4.4)
+            scale = np.ones(n, dtype=np.float64)        # record ticks per tick of the block index
+            for r in own_rows:
+                scale[r] = self.index.block_tick_scale(r, channel)
+            own = scale[record] != 1.0
+            rec_ticks = np.array([r.ticks for r in self.records], dtype=np.float64)
+            tick0[own] *= scale[record][own]
+            tick1[own] = np.minimum(tick1[own] * scale[record][own], rec_ticks[record][own])
         # stored -> units once per distinct units object, on all its blocks at once; min and max are
         # then put in order (a negative slope swaps them) and a block missing either stays NaN in both
         unit_of_block = np.repeat(unit_of, counts)
@@ -685,9 +717,24 @@ class AdichtFile:
             gap = np.isnan(a) | np.isnan(b)
             lo[gap] = hi[gap] = np.nan
             mn[sel], mx[sel] = lo, hi
-        t = ChannelBlockTable(record, tick0, tick0 + tk, mn, mx, first, complete, gen)
+        t = ChannelBlockTable(record, tick0, tick1, mn, mx, first, complete, gen)
         self._tables[channel] = t
         return t
+
+    def block_widths(self, channel: int) -> np.ndarray:
+        """The ticks a full storage block of ``channel`` spans, per record (float64, read-only, built once):
+        ``BLOCK_TICKS``, or more where the channel is sampled below the tick rate and its blocks are its
+        own (:meth:`Record.block_width_ticks`)."""
+        w = self._widths.get(channel)
+        if w is None:
+            if self.index.any_own_blocks():
+                w = np.array([self.index.block_width_ticks(r, channel) for r in range(len(self.records))],
+                             dtype=np.float64)
+            else:
+                w = np.full(len(self.records), float(BLOCK_TICKS))
+            w.setflags(write=False)
+            self._widths[channel] = w
+        return w
 
 
 class Record:
@@ -759,6 +806,35 @@ class Record:
     def samples_per_tick(self, channel: int) -> float:
         return self.file.index.samples_per_tick(self.index, channel)
 
+    def n_blocks(self, channel: int) -> int:
+        """The storage blocks of ``channel`` in this record, as :meth:`AdichtFile.decode_block` numbers
+        them: the record's (:attr:`block_ticks`), except for a ``.adicht`` channel sampled below the tick
+        rate, which fills blocks of up to 16000 of its own samples (``docs/FORMAT.md`` §4.4) and so usually has
+        fewer."""
+        return self.file.index.n_blocks(self.index, channel)
+
+    def block_width_ticks(self, channel: int) -> float:
+        """The ticks a full storage block of ``channel`` spans: ``BLOCK_TICKS``, or for a channel with
+        blocks of its own ``BLOCK_TICKS`` times the ratio of the tick rate to its rate."""
+        return self.file.index.block_width_ticks(self.index, channel)
+
+    def block_spans(self, channel: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(start, stop)``: the ticks of this record that every block of ``channel``'s block index
+        spans (float64; empty for a legacy parse or a channel without data).  A channel sampled below
+        the tick rate counts its blocks in ticks of its own rate; they are converted here, the last
+        block ending at the record's end at the latest."""
+        cr = self.file.channel_record(self.index, channel)
+        if cr is None or cr.dtype == "none":
+            e = np.zeros(0)
+            return e, e
+        ticks = np.array([b.ticks for b in cr.blocks], dtype=np.float64)
+        stop = np.cumsum(ticks)
+        start = stop - ticks
+        scale = self.file.index.block_tick_scale(self.index, channel)
+        if scale != 1.0:
+            start, stop = np.minimum(start * scale, self.ticks), np.minimum(stop * scale, self.ticks)
+        return start, stop
+
     def sample_rate_hz(self, channel: int) -> float:
         return self.tick_rate_hz * self.samples_per_tick(channel)
 
@@ -805,11 +881,11 @@ class Record:
     def _read_samples(self, channel: int, s0: int, s1: int) -> np.ndarray:
         """Stored values of samples ``[s0, s1)``."""
         out: list[np.ndarray] = []
-        tick0 = 0
-        for b, bt in enumerate(self.block_ticks):
-            b0 = self.tick_to_sample(tick0, channel)
-            b1 = self.tick_to_sample(tick0 + bt, channel)
-            tick0 += bt
+        bounds = self.file.index.sample_bounds(self.index, channel)     # the samples of the channel's own blocks
+        n_blocks = len(bounds) - 1
+        b = max(int(np.searchsorted(bounds, s0, side="right")) - 1, 0)   # the blocks before it end at s0 or earlier
+        for b in range(b, n_blocks):
+            b0, b1 = int(bounds[b]), int(bounds[b + 1])
             if b1 <= s0:
                 continue
             if b0 >= s1:
@@ -847,7 +923,9 @@ class Record:
         """One value per tick in ``[start, stop)``, as float64 like :meth:`read`.  A channel
         stored at every tick is read as it is; one stored at every *d*-th tick is
         up-sampled the way LabChart's own export does (:func:`decimate.upsample_like_labchart`:
-        linear interpolation, ADC counts rounded to whole counts, the last sample held)."""
+        linear interpolation, ADC counts rounded to whole counts, the last sample held, also
+        over the ticks after it: a ``.adicht`` channel below the tick rate can end a few samples
+        short of the record).  NaN for a record in which such a channel has no sample at all."""
         stop = self.ticks if stop is None else min(stop, self.ticks)
         start = max(0, start)
         spt = self.samples_per_tick(channel)
@@ -857,13 +935,22 @@ class Record:
             return self.read(channel, start, stop, units=units)
         d = int(round(1.0 / spt))
         if d < 1 or abs(d * spt - 1.0) > 1e-9:
-            raise ValueError(f"channel {channel + 1} is stored at {spt:g} samples per tick; "
-                             "only whole-number rate ratios can be up-sampled")
+            raise ValueError(f"channel {channel + 1} is sampled at {self.sample_rate_hz(channel):g} Hz and the tick rate "
+                             f"{self.tick_rate_hz:g} Hz is not a whole multiple of that: it cannot be up-sampled to "
+                             "share a table with channels at another rate; export it on its own")
         total = self.n_samples(channel)
-        k0 = start // d
-        k1 = min(total, (stop - 1) // d + 2)         # up to the sample after the last tick's interval
-        raw = upsample_like_labchart(self._read_samples(channel, k0, k1), d, start, stop, first=k0, total=total)
-        return self.convert(channel, raw) if units else raw.astype(np.float64)
+        if total == 0:
+            return np.full(stop - start, np.nan)
+        # a stretch at a time: the up-sampling keeps a dozen arrays of its length (about 100 bytes a tick, a gigabyte
+        # for a 90-minute record at 2 kHz); the result is the same, element by element
+        out = np.empty(stop - start)
+        for a in range(start, stop, UPSAMPLE_CHUNK_TICKS):
+            b = min(stop, a + UPSAMPLE_CHUNK_TICKS)
+            k0 = min(a // d, total - 1)
+            k1 = min(total, (b - 1) // d + 2)         # up to the sample after the last tick's interval
+            raw = upsample_like_labchart(self._read_samples(channel, k0, k1), d, a, b, first=k0, total=total)
+            out[a - start: b - start] = self.convert(channel, raw) if units else raw
+        return out
 
     def convert(self, channel: int, stored: np.ndarray) -> np.ndarray:
         """Stored values -> what :meth:`read` returns (also used for block min/max)."""
@@ -899,7 +986,8 @@ class Record:
     # -- overview for plotting -----------------------------------------------
     def block_envelope(self, channel: int, units: bool = True,
                        fill: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """``(t_start, t_end, min, max)`` per 16000-tick block, straight from the
+        """``(t_start, t_end, min, max)`` per storage block of the channel (16000 ticks, or 16000 of its
+        own samples below the tick rate: :meth:`block_spans`), straight from the
         Map stream's block index (nothing is decoded).  Empty arrays for a
         legacy parse or a channel without data.  A block whose min/max the index
         does not hold is decoded (``fill``) or NaN (``fill=False``)."""
@@ -907,9 +995,9 @@ class Record:
         if cr is None or cr.dtype == "none":
             e = np.zeros(0)
             return e, e, e, e
-        ticks = np.array([b.ticks for b in cr.blocks], dtype=np.float64)
-        t1 = np.cumsum(ticks) / self.tick_rate_hz
-        t0 = t1 - ticks / self.tick_rate_hz
+        start, stop = self.block_spans(channel)
+        t1 = stop / self.tick_rate_hz
+        t0 = t1 - (stop - start) / self.tick_rate_hz
         mins, maxs = self.file.block_minmax(self.index, channel, fill)
         if units:
             mins, maxs = self.convert(channel, mins), self.convert(channel, maxs)
@@ -1040,7 +1128,8 @@ class Record:
         t1 = stop / self.tick_rate_hz
         cr = self.file.channel_record(self.index, channel)
         span = stop - start
-        if cr is not None and n_points > 0 and (span >= n_points * BLOCK_TICKS or (coarse and span >= BLOCK_TICKS)):
+        width = self.block_width_ticks(channel) if cr is not None else BLOCK_TICKS
+        if cr is not None and n_points > 0 and (span >= n_points * width or (coarse and span >= width)):
             b0, b1, mins, maxs = self.block_envelope(channel, units, fill)
             return self._spread(t0, t1, n_points, b0, b1, mins, maxs)
         if from_summaries:
@@ -1049,5 +1138,13 @@ class Record:
                 return got
         x = self.read(channel, start, stop, units=units)
         mins, maxs = minmax_envelope(x, n_points)
+        if len(x) and self.file.index.has_own_blocks(self.index, channel):
+            # a channel with blocks of its own can end a sample or two short of its record (FORMAT.md §4.4): when
+            # it ends before ``stop`` it is spread over the time of its samples, not over the whole range (judged in
+            # whole numbers: sample k is at tick k * tick_rate / rate, and every other channel keeps its times)
+            end = self.tick_to_sample(start, channel) + len(x)      # the sample after the last one read
+            rate = int(self.file.channel_record(self.index, channel).tick_rate_hz)
+            if end * int(self.tick_rate_hz) < stop * rate:
+                t1 = max(t0, end / rate)
         t = np.linspace(t0, t1, len(mins), endpoint=False) + (t1 - t0) / max(len(mins), 1) / 2
         return t, mins, maxs

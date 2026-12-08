@@ -155,7 +155,9 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
   next move). Anything new that changes a plot on a move belongs in that turn, not in a timer.
 - **Wide views use the block index, not a decode**: `lod.curve_for_range` takes the index
   envelope whenever a bucket spans a quarter block or more; a whole-file view of a 200 MB
-  file then renders in under a second instead of ten.
+  file then renders in under a second instead of ten. The block is the channel's own
+  (`Record.block_width_ticks`: 8000 s for a 2 Hz channel at a 2 kHz tick, `docs/FORMAT.md` §4.4), and
+  the quick pass takes a whole record narrower than such a block from the index as well (`lod._reach`).
 - **A missing min/max is never filled on the GUI thread.** LabChart for Mac documents leave
   many blocks without one (NaN in the index): the coarse pass and `global_range` call
   `block_envelope(..., fill=False)`, the worker's pass fills them (`fill=True`, cached in

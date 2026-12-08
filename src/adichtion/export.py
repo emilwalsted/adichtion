@@ -139,10 +139,19 @@ def _channel_list(chs: Sequence[int]) -> str:
 
 def upsampling_notice(f: AdichtFile, selections: Sequence[Selection], channels: Sequence[int]) -> Optional[str]:
     """What an export of ``selections`` up-samples, in a sentence for the user; None when
-    every table keeps its channels' own rate."""
+    every table keeps its channels' own rate.  A channel whose rate does not divide the tick
+    rate cannot be up-sampled (:meth:`Record.read_ticks`); the sentence says so instead."""
     up = upsampled_channels(f, selections, channels)
     if not up:
         return None
+    odd = sorted({c for s in selections for c in channels
+                  if c in up and not can_upsample(f.records[s.record], c)})
+    if odd:
+        one = len(odd) == 1
+        return (f"Channel{'' if one else 's'} {_channel_list([c + 1 for c in odd])} cannot share a table with channels "
+                f"at another rate: the tick rate is not a whole multiple of {'its' if one else 'their'} rate, so "
+                f"{'it' if one else 'they'} cannot be up-sampled. Export {'it' if one else 'them'} on "
+                f"{'its' if one else 'their'} own.")
     targets = sorted({f.records[s.record].tick_rate_hz for s in selections})
     by_rate: dict[float, list[int]] = {}
     for c, r in up.items():
@@ -154,19 +163,44 @@ def upsampling_notice(f: AdichtFile, selections: Sequence[Selection], channels: 
             "as LabChart's own export does).")
 
 
+def can_upsample(record: Record, channel: int) -> bool:
+    """Is the tick rate a whole multiple of the channel's rate, so that :meth:`Record.read_ticks` can up-sample it
+    to share a table with channels at another rate (a channel at the tick rate is its own multiple)?"""
+    spt = record.samples_per_tick(channel)
+    d = int(round(1.0 / spt)) if spt > 0 else 0
+    return d >= 1 and abs(d * spt - 1.0) <= 1e-9
+
+
+def _longest(record: Record, channels: Sequence[int], start: int, stop: int) -> tuple[int, int]:
+    """``(channel, samples)``: the first of ``channels`` (which share a rate) with the most samples in
+    ``[start, stop)``.  Channels at the tick rate all have the same count; channels below it each store
+    their own (``docs/FORMAT.md`` §4.4), and one can end a sample or two before another."""
+    best, most = channels[0], -1
+    for c in channels:
+        n = max(0, record.tick_to_sample(stop, c) - record.tick_to_sample(start, c))
+        if n > most:
+            best, most = c, n
+    return best, most
+
+
 def _table(record: Record, selection: Selection, channels: Sequence[int], units: bool):
-    """``(time, columns, rate, row_of_tick)`` of one table (:func:`table_plan`)."""
+    """``(time, columns, rate, row_of_tick)`` of one table (:func:`table_plan`).  Every column has a
+    row per time; a channel that stores fewer samples than the longest one ends in NaN."""
     rate, up = table_plan(record, channels)
     start, stop = max(0, selection.start), min(selection.stop, record.ticks)
     if up:
         t = np.arange(start, stop) / record.tick_rate_hz
         cols = [record.read_ticks(c, start, stop, units=units) for c in channels]
         return t, cols, rate, (lambda tick: tick - start)
-    c0 = channels[0]
+    c0, n = _longest(record, channels, start, stop)
     t = record.time(start, stop, c0)
     cols = [record.read(c, start, stop, units=units) for c in channels]
+    cols = [col if len(col) == n else np.concatenate([np.asarray(col[:n], dtype=np.float64), np.full(n - min(len(col), n), np.nan)])
+            for col in cols]
     s0 = record.tick_to_sample(start, c0)
-    return t, cols, rate, (lambda tick: record.tick_to_sample(tick, c0) - s0)
+    # a comment after the last row (in the last sample interval of a channel below the tick rate, or after the
+    # last sample a channel stores) goes on the last row
+    return t, cols, rate, (lambda tick: min(record.tick_to_sample(tick, c0) - s0, max(n - 1, 0)))
 
 
 def table_rows(record: Record, selection: Selection, channels: Sequence[int]) -> int:
@@ -175,12 +209,12 @@ def table_rows(record: Record, selection: Selection, channels: Sequence[int]) ->
     start, stop = max(0, selection.start), min(selection.stop, record.ticks)
     if up:
         return max(0, stop - start)
-    return max(0, record.tick_to_sample(stop, channels[0]) - record.tick_to_sample(start, channels[0]))
+    return _longest(record, channels, start, stop)[1]
 
 
 def _comment_rows(record: Record, selection: Selection, row_of_tick) -> dict[int, list[str]]:
     """Comments inside the selection, keyed by the row they fall on (the first row at or
-    after the comment)."""
+    after the comment, the last row for a comment after it)."""
     by_row: dict[int, list[str]] = {}
     for cm in record.comments:
         if selection.start <= cm.tick < selection.stop:

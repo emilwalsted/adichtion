@@ -136,14 +136,46 @@ class MacBlockIndex:
     :class:`adichtion.blocks.SubBlockIndex` for what :class:`AdichtFile` uses."""
 
     def __init__(self, n_channels: int, blocks: list[list[list[Optional[MacBlock]]]],
-                 decimation: list[list[int]]):
+                 decimation: list[list[int]], block_ticks: Optional[list[list[int]]] = None):
         self.n_channels = n_channels
         self._blocks = blocks              # [record][block][channel]
         self._decimation = decimation      # [record][channel], 0 = no data
+        # [record][block]: ticks of every storage block (every channel shares them, decimated or not)
+        self._block_ticks = block_ticks if block_ticks is not None else \
+            [[BLOCK_TICKS] * len(rec) for rec in blocks]
         self.subblocks: list = []          # the Windows chain walk has no counterpart here
+        self._bounds_memo: dict[tuple[int, int], np.ndarray] = {}
 
     def get(self, record: int, block: int, channel: int) -> Optional[MacBlock]:
         return self._blocks[record][block][channel]
+
+    def n_blocks(self, record: int, channel: int) -> int:
+        """Every channel has the record's storage blocks (a decimated one stores fewer samples in each)."""
+        return len(self._blocks[record])
+
+    def has_own_blocks(self, record: int, channel: int) -> bool:
+        return False
+
+    def any_own_blocks(self) -> bool:
+        return False
+
+    def block_tick_scale(self, record: int, channel: int) -> float:
+        """The block index counts the record's ticks for every channel."""
+        return 1.0
+
+    def block_width_ticks(self, record: int, channel: int) -> float:
+        return float(BLOCK_TICKS)
+
+    def sample_bounds(self, record: int, channel: int) -> np.ndarray:
+        """The first sample of each storage block of the record and the end of the last (int64,
+        computed once and read-only)."""
+        got = self._bounds_memo.get((record, channel))
+        if got is None:
+            ticks = np.cumsum([0] + list(self._block_ticks[record]))
+            got = np.array([self.tick_to_sample(record, channel, int(t)) for t in ticks], dtype=np.int64)
+            got.setflags(write=False)
+            self._bounds_memo[(record, channel)] = got
+        return got
 
     def has_data(self, channel: int) -> bool:
         return any(dec[channel] for dec in self._decimation)
@@ -476,6 +508,8 @@ def _read_mac_document(path: Union[str, os.PathLike], data: Optional[bytes] = No
     movies = _record_movies(chunk("Cnt1") if res.find("Cnt1") else b"",
                             chunk("CntD") if res.find("CntD") else b"", n_records)
     record_clock = [clock[ks[0]] if ks[0] < len(clock) else None for ks in by_record]
-    return MacDocument(path=path, chart=chart, index=MacBlockIndex(n_channels, block_table, decimation),
+    return MacDocument(path=path, chart=chart,
+                       index=MacBlockIndex(n_channels, block_table, decimation,
+                                           [[b.ticks for b in rec.blocks] for rec in records]),
                        version=saved, created_version=created, settings=settings, record_movies=movies,
                        record_clock_us=record_clock, marks=marks)

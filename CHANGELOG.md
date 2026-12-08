@@ -5,6 +5,27 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Files with channels sampled below the tick rate open** (GitHub issue #1). LabChart 8 for Windows stores such a
+  channel in blocks of its own, counted at its own rate, so its block index is shorter than the record's; 1.1.0 refused
+  the file (`ChartDataError`, then `BlocksFormatError`). Every part of adichtion now reads each channel through its
+  own blocks: the viewer, the exports, `adichtion check`, `verify`, `infer` and `bench`. Sample *k* of such a channel
+  is placed at *k* divided by its own rate from the record start, as in a LabChart for Mac document (for `.adicht`
+  files this is inferred). A table of channels at different rates up-samples the slower ones by LabChart's rule and
+  holds a channel's last sample to the end of the record (adichtion's choice); a channel whose rate does not divide
+  the tick rate cannot be up-sampled, and the export says so. Files whose channels are all at the tick rate read
+  exactly as before. The layout is known from one user's report (docs/FORMAT.md §4.4).
+- A channel below the tick rate in a record of one block (16000 ticks at most), which 1.1.0 could open, now reads by the
+  same rule: 1.1.0 took its rate from its samples per tick, so one that ends early read too slow, and rounded where
+  its samples fall (docs/beslutninger.md 2026-12-08).
+- `adichtion infer` compares a channel only with channels stored at its rate, which also covers the channels of a
+  LabChart for Mac document that are kept every n-th tick.
+- Zoomed in between two samples of a channel not stored at every tick (also a LabChart for Mac document's decimated
+  channels), the viewer draws the line that joins them, and *Zoom to fit* fits it; it showed nothing there before.
+- An export of channels not stored at every tick (also a LabChart for Mac document's decimated channels on their own)
+  writes a comment in the last sample's interval on the last row; 1.1.0 dropped it.
+
 ## [1.1.0] – 2026-11-17
 
 A file that is damaged or cut short now always gives an `adichtion.AdichtionError` instead of an arbitrary error,

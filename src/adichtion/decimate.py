@@ -41,12 +41,14 @@ def upsample_like_labchart(samples: np.ndarray, d: int, start: int, stop: int, f
     tick ``k * d``); ``total`` is the channel's number of samples in the record (default:
     ``first + len(samples)``).  Between two samples the value is interpolated linearly;
     whole-number samples (ADC counts) are rounded to whole counts, half away from zero,
-    others are left unrounded.  After the last sample its value is held.  The samples
-    must cover ``start`` and the sample after ``stop - 1`` where there is one."""
+    others are left unrounded.  After the last sample its value is held, also past the
+    tick ``total * d`` (a ``.adicht`` channel sampled below the tick rate can end a few
+    samples short of the record, ``docs/FORMAT.md`` §4.4).  The samples must cover the
+    sample at or before ``start`` and the one after ``stop - 1`` where there is one."""
     x = np.asarray(samples)
     total = first + len(x) if total is None else total
     ticks = np.arange(start, stop, dtype=np.int64)
-    k = ticks // d                                   # the sample at or before each tick
+    k = np.minimum(ticks // d, total - 1)            # the sample at or before each tick (the last one after it)
     j = ticks - k * d
     nxt = np.minimum(k + 1, total - 1)
     i0, i1 = k - first, nxt - first

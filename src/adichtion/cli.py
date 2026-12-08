@@ -17,9 +17,11 @@ strings   dump the tagged UTF-16 strings of the Map stream (debugging)
 from __future__ import annotations
 
 import argparse
+import bisect
+import itertools
 import os
 import sys
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -27,7 +29,7 @@ from . import __version__
 from .chartdata import tagged_strings
 from .container import AdichtContainer
 from .errors import AdichtionError
-from .export import FORMATS, export_selections, read_labchart_text, upsampling_notice, whole_file
+from .export import FORMATS, can_upsample, export_selections, read_labchart_text, table_plan, upsampling_notice, whole_file
 from .file import AdichtFile, Selection
 from . import videoclip
 
@@ -156,26 +158,49 @@ def _salvage_report(path: str) -> None:
             view = memoryview(c.read_stream(bl))
         except AdichtionError:
             view = memoryview(b"")
+
+        def readable(off: int, fits: Callable[[int], bool]) -> bool:
+            """Whether the sub-block at ``off`` is whole, holds a sample count ``fits`` accepts, and decodes."""
+            try:
+                sb = subblock_at(view, off)
+                if sb.body_offset + sb.body_size > len(view) or not fits(sb.n_samples):
+                    return False
+                decode_subblock(view[sb.body_offset: sb.body_offset + sb.body_size], sb)
+            except (AdichtionError, IndexError):
+                return False
+            return True
+
         for rec in chart.records:
-            n_ok, first_bad, t = 0, None, 0
+            starts = list(itertools.accumulate((info.ticks for info in rec.blocks), initial=0))
+            ends = starts[1:]
+            # a channel sampled below the tick rate fills blocks of its own, counted in its own ticks
+            # (docs/FORMAT.md §4.4): every block of the record that one of its unreadable blocks overlaps
+            # is marked (+1 where the run of such blocks starts, -1 where it ends)
+            grid, marks = [], [0] * (len(rec.blocks) + 1)
+            for ch in rec.channels:
+                if not ch.own_blocks:
+                    grid.append(ch)
+                    continue
+                scale, t = rec.tick_rate_hz / ch.tick_rate_hz, 0
+                for blk in ch.blocks:
+                    if not readable(blk.offset, lambda n, k=blk.ticks: n == k):
+                        s, e = t * scale, (t + blk.ticks) * scale
+                        b0, b1 = bisect.bisect_right(ends, s), bisect.bisect_left(starts, e, hi=len(ends))
+                        if b0 < b1:
+                            marks[b0] += 1
+                            marks[b1] -= 1
+                    t += blk.ticks
+            n_ok, first_bad, lost = 0, None, 0
             for b, info in enumerate(rec.blocks):
-                ok = True
-                for ch in rec.channels:
-                    try:
-                        sb = subblock_at(view, ch.blocks[b].offset)
-                        if sb.body_offset + sb.body_size > len(view):
-                            raise AdichtionError("cut short")
-                        if info.ticks <= 0 or (sb.n_samples % info.ticks and info.ticks % max(sb.n_samples, 1)):
-                            raise AdichtionError("sample count does not fit the block")
-                        decode_subblock(view[sb.body_offset: sb.body_offset + sb.body_size], sb)
-                    except (AdichtionError, IndexError):    # IndexError: a channel's block list shorter than the record's
-                        ok = False
-                        break
+                k, t = info.ticks, starts[b]
+                lost += marks[b]
+                ok = k > 0 and not lost and all(
+                    b < len(ch.blocks) and readable(ch.blocks[b].offset, lambda n: not (n % k and k % max(n, 1)))
+                    for ch in grid)
                 if ok:
                     n_ok += 1
                 elif first_bad is None:
                     first_bad = (b, t)
-                t += info.ticks
             rate = rec.tick_rate_hz
             where = ""
             if first_bad is not None:
@@ -219,15 +244,15 @@ def cmd_check(a: argparse.Namespace) -> None:
                 # a Mac document's index holds the envelope of the signal before decimation:
                 # a decimated channel's samples lie inside it (MAC_FORMAT.md §3)
                 inside = f.kind == "mac" and f.index.decimation(rec.index, ch) > 1
-                t0 = 0
+                starts, stops = rec.block_spans(ch)     # in record ticks, also for a channel with blocks of its own
                 for b, blk in enumerate(f.channel_record(rec.index, ch).blocks):
-                    start, t0 = t0, t0 + blk.ticks
                     try:
                         x = f.decode_block(rec.index, b, ch, cache=False)    # each block once: no cache to fill
                     except AdichtionError as exc:
                         damaged += 1
                         rate = rec.tick_rate_hz
-                        span = f"{start / rate:.3f}-{t0 / rate:.3f} s" if rate else f"ticks {start}-{t0}"
+                        start, stop = float(starts[b]), float(stops[b])
+                        span = f"{start / rate:.3f}-{stop / rate:.3f} s" if rate else f"ticks {start:.0f}-{stop:.0f}"
                         print(f"DAMAGED: record {rec.index + 1} channel {ch + 1} block {b + 1} "
                               f"({span} of the record): {exc}")
                         continue
@@ -376,24 +401,62 @@ def cmd_verify(a: argparse.Namespace) -> None:
         channels = _parse_channels(a.channels, f.n_channels)
         if len(channels) != vals.shape[1]:
             sys.exit(f"error: export has {vals.shape[1]} value columns but {len(channels)} channels were selected")
-        rate = rec.sample_rate_hz(channels[0])
-        start = int(round(t[0] * rate))
-        stop = start + len(t)
+        if not len(t):
+            sys.exit("error: the export has no rows of data")
+        try:
+            # the table the export would have: the channels' own rate, or a row per tick with the slower
+            # channels up-sampled when their rates differ (what LabChart writes too)
+            rate, up = table_plan(rec, channels)
+        except ValueError as exc:
+            sys.exit(f"error: {exc}")
+        odd = [ch for ch in up if not can_upsample(rec, ch)]
+        if odd:
+            ch = odd[0]
+            sys.exit(f"error: channel {ch + 1} is sampled at {rec.sample_rate_hz(ch):g} Hz and the tick rate "
+                     f"{rec.tick_rate_hz:g} Hz is not a whole multiple of that, so it cannot be up-sampled to the "
+                     "export's table; verify an export of it on its own")
+        first = int(round(t[0] * rate))             # the tick, or the sample at the table's rate, of the first row
         ok = True
         for col, ch in enumerate(channels):
-            x = rec.read(ch, int(round(start / rec.samples_per_tick(ch))), int(round(stop / rec.samples_per_tick(ch))), units=not a.raw)
+            name = f"channel {ch + 1:3d} {f.channel_titles[ch]:20}"
+            if up:
+                x = rec.read_ticks(ch, first, first + len(t), units=not a.raw)
+            else:
+                # the ticks before which the channel has taken the first row's and the last row's samples
+                t0, t1 = (bisect.bisect_left(range(rec.ticks + 1), k, key=lambda tick: rec.tick_to_sample(tick, ch))
+                          for k in (first, first + len(t)))
+                x = rec.read(ch, t0, t1, units=not a.raw)
             y = vals[:, col]
             m = min(len(x), len(y))
+            if m == 0:
+                if np.isnan(y).all():       # what an export writes where the channel has no sample (below)
+                    print(f"{name}: no samples at the export's rows, and none in the export")
+                else:
+                    print(f"{name}: the record has no samples at the export's rows")
+                    ok = False
+                continue
             x, y = x[:m], y[:m]
+            # NaN is no sample: a record without one, or the rows after the last sample of a channel that ends
+            # before another at its rate (docs/FORMAT.md §4.4).  It must be NaN on both sides; the rest is compared.
+            gap = np.isnan(x)
+            if (gap != np.isnan(y)).any():
+                print(f"{name}: {int((gap != np.isnan(y)).sum())} of {m} rows hold a value on one side only")
+                ok = False
+                continue
+            if gap.all():
+                print(f"{name}: no samples at the export's rows, and none in the export")
+                continue
+            x, y = x[~gap], y[~gap]
+            n = len(x)
             if a.fit:
                 A = np.vstack([x, np.ones_like(x)]).T
                 (k, b), *_ = np.linalg.lstsq(A, y, rcond=None)
                 res = np.abs(y - (k * x + b)).max()
-                print(f"channel {ch + 1:3d} {f.channel_titles[ch]:20}: y = {k:.9g} * x + {b:.6g}, max residual {res:.3g} over {m} samples")
+                print(f"{name}: y = {k:.9g} * x + {b:.6g}, max residual {res:.3g} over {n} samples")
                 ok &= res < 1e-3 * max(1.0, np.abs(y).max())
             else:
                 err = np.abs(y - x)
-                print(f"channel {ch + 1:3d} {f.channel_titles[ch]:20}: max |diff| {err.max():.3g} over {m} samples (export decimals {header.get('Interval', '?')})")
+                print(f"{name}: max |diff| {err.max():.3g} over {n} samples (export decimals {header.get('Interval', '?')})")
                 ok &= err.max() < 1e-4 * max(1.0, np.abs(y).max())
         print("VERDICT:", "match" if ok else "MISMATCH")
         sys.exit(0 if ok else 1)

@@ -34,14 +34,18 @@ Bit-plane coding (see ``docs/FORMAT.md`` for the full description):
 
 All decoders are pure numpy and stateless; :class:`SubBlockIndex` maps the
 sub-blocks of a file to ``(record, block, channel)`` without decoding anything.
+A channel sampled below the tick rate fills blocks of its own (16000 of its own
+samples, the last shorter; ``docs/FORMAT.md`` §4.4), so a block number is the
+channel's own, which for a channel at the tick rate is the record's.
 """
 from __future__ import annotations
 
 from .errors import AdichtionError
 
+import math
 import struct
 from dataclasses import dataclass, replace
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -253,31 +257,111 @@ def decode_subblock(body: bytes | memoryview, sb: SubBlock, prev_last: float = 0
 
 
 # -- mapping sub-blocks to records/blocks/channels --------------------------------
-class SubBlockIndex:
-    """Maps ``(record, block, channel)`` to sub-blocks.
+@dataclass(frozen=True)
+class OwnBlocks:
+    """The blocks of their own of a channel sampled below the tick rate in one record (``docs/FORMAT.md``
+    §4.4), as the Map stream's block index gives them: the sub-blocks in block order, the samples of each
+    as the block index counts them (such a channel counts ticks at its own rate) and ``rate`` = ``(its rate,
+    the record's tick rate)`` in Hz."""
 
-    ``blocks_per_record`` gives the tick count of every block of every record
-    (from the Map stream).  The channel count is derived: the number of
-    sub-blocks must be ``n_channels * total_blocks``.
+    subblocks: tuple[SubBlock, ...]
+    ticks: tuple[int, ...]
+    rate: tuple[int, int]
+
+
+class SubBlockIndex:
+    """Maps ``(record, block, channel)`` to sub-blocks, ``block`` being the channel's own block number: the
+    record's for a channel on the record's blocks (16000 ticks each, the last shorter; one sub-block per
+    block), a count of its own for a channel sampled below the tick rate, which fills blocks of its own
+    samples (``docs/FORMAT.md`` §4.4).
+
+    ``subblocks`` are the sub-blocks of the channels on the record's blocks in the order record, block,
+    channel, and ``blocks_per_record`` gives the tick count of every block of every record (from the Map
+    stream).  Without ``own`` the channel count is derived: the number of sub-blocks must be
+    ``n_channels * total_blocks``.  That order is the chain's own when every channel is on the record's
+    blocks (FORMAT.md §4), and the scan fallback passes the walk of the chain.  ``own`` gives the blocks of
+    their own by ``(record, channel)``, with ``n_channels``; :attr:`subblocks` is then every sub-block in
+    stream order (sorted by offset), each numbered by its place there.
     """
 
     def __init__(self, subblocks: Sequence[SubBlock], blocks_per_record: Sequence[Sequence[int]],
-                 channel_dtypes: Optional[Sequence[str]] = None):
+                 channel_dtypes: Optional[Sequence[str]] = None,
+                 own: Optional[Mapping[tuple[int, int], OwnBlocks]] = None, n_channels: Optional[int] = None):
         self.subblocks = list(subblocks)
         self.blocks_per_record = [list(b) for b in blocks_per_record]
         total_blocks = sum(len(b) for b in self.blocks_per_record)
-        if total_blocks == 0 or len(self.subblocks) % total_blocks:
-            raise BlocksFormatError(
-                f"{len(self.subblocks)} sub-blocks cannot be divided over {total_blocks} blocks")
-        self.n_channels = len(self.subblocks) // total_blocks
+        # the channels with blocks of their own: sub-blocks, block lengths, (rate, tick rate) in lowest terms
+        self._own_subs: dict[tuple[int, int], list[SubBlock]] = {}
+        self._own_ticks: dict[tuple[int, int], tuple[int, ...]] = {}
+        self._own_rate: dict[tuple[int, int], tuple[int, int]] = {}
+        self._grid = self.subblocks                         # the channels on the record's blocks
+        self._column: Optional[list[list[int]]] = None      # with own: a channel's column among them (-1: own)
+        self._stride: Optional[list[int]] = None            # with own: how many there are, per record
+        if own:
+            self._take_own_blocks(own, n_channels, total_blocks)
+        else:
+            if total_blocks == 0 or len(self.subblocks) % total_blocks:
+                raise BlocksFormatError(
+                    f"{len(self.subblocks)} sub-blocks cannot be divided over {total_blocks} blocks")
+            self.n_channels = len(self.subblocks) // total_blocks
         # first sub-block index of every record
         self._record_base: list[int] = []
         base = 0
-        for blocks in self.blocks_per_record:
+        for r, blocks in enumerate(self.blocks_per_record):
             self._record_base.append(base)
-            base += len(blocks) * self.n_channels
+            base += len(blocks) * (self.n_channels if self._stride is None else self._stride[r])
+        if own:
+            if len(self._grid) != base:
+                raise BlocksFormatError(f"{len(self._grid)} sub-blocks for {base} blocks of the channels "
+                                        f"at the tick rate")
+            self._number_in_stream_order()
         self._fix_unpacked_dtypes(channel_dtypes)
         self._check_sample_counts()
+
+    def _take_own_blocks(self, own: Mapping[tuple[int, int], OwnBlocks], n_channels: Optional[int],
+                         total_blocks: int) -> None:
+        n_own = sum(len(ob.subblocks) for ob in own.values())
+        if total_blocks == 0:
+            raise BlocksFormatError(f"{len(self.subblocks) + n_own} sub-blocks cannot be divided over 0 blocks")
+        if not n_channels or n_channels < 1:
+            raise BlocksFormatError("blocks of their own need the channel count")
+        self.n_channels = n_channels
+        n_records = len(self.blocks_per_record)
+        for (r, ch), ob in own.items():
+            rate, tick_rate = (int(v) for v in ob.rate)
+            if not (0 <= r < n_records and 0 <= ch < n_channels) or not 0 < rate < tick_rate \
+                    or len(ob.ticks) != len(ob.subblocks):
+                raise BlocksFormatError(f"record {r} channel {ch}: {len(ob.subblocks)} sub-blocks at {rate} Hz "
+                                        f"(tick rate {tick_rate} Hz) for {len(ob.ticks)} blocks")
+            g = math.gcd(rate, tick_rate)
+            self._own_rate[(r, ch)] = (rate // g, tick_rate // g)
+            self._own_ticks[(r, ch)] = tuple(int(t) for t in ob.ticks)
+            self._own_subs[(r, ch)] = list(ob.subblocks)
+        self._column, self._stride = [], []
+        for r in range(n_records):
+            column, k = [], 0
+            for ch in range(n_channels):
+                if (r, ch) in self._own_rate:
+                    column.append(-1)
+                else:
+                    column.append(k)
+                    k += 1
+            self._column.append(column)
+            self._stride.append(k)
+
+    def _number_in_stream_order(self) -> None:
+        """:attr:`subblocks` becomes every sub-block in stream order, each numbered by its place there (the cache
+        key, and how a fix finds it).  Where LabChart puts a channel's blocks of its own in the chain is not known
+        (the one such file reported was read through its block index), so the order of the offsets is taken."""
+        stream = sorted(self._grid + [sb for subs in self._own_subs.values() for sb in subs], key=lambda sb: sb.offset)
+        if any(sb.index != k for k, sb in enumerate(stream)):
+            renumbered: dict[int, SubBlock] = {}
+            for k, sb in enumerate(stream):
+                renumbered.setdefault(id(sb), replace(sb, index=k))
+            self._grid = [renumbered[id(sb)] for sb in self._grid]
+            self._own_subs = {key: [renumbered[id(sb)] for sb in subs] for key, subs in self._own_subs.items()}
+            stream = [renumbered[id(sb)] for sb in stream]
+        self.subblocks = stream
 
     def _fix_unpacked_dtypes(self, channel_dtypes: Optional[Sequence[str]]) -> None:
         """Unpacked sub-blocks carry no 32-bit flag; give them the data type of
@@ -295,26 +379,71 @@ class SubBlockIndex:
             if not is_float:
                 continue
             for r in range(len(self.blocks_per_record)):
-                for b in range(len(self.blocks_per_record[r])):
-                    i = self._record_base[r] + b * self.n_channels + ch
-                    sb = self.subblocks[i]
+                for b in range(self.n_blocks(r, ch)):
+                    sb = self.get(r, b, ch)
                     if not sb.is_packed and not sb.is_float:
-                        self.subblocks[i] = replace(sb, flags=sb.flags | FLAG_32BIT, n_samples=sb.body_size // 4)
+                        self._put(r, b, ch, replace(sb, flags=sb.flags | FLAG_32BIT, n_samples=sb.body_size // 4))
+
+    def _put(self, record: int, block: int, channel: int, new: SubBlock) -> None:
+        """Put ``new`` in the place of the sub-block :meth:`get` gives for ``(record, block, channel)``."""
+        if self._column is None:
+            self.subblocks[self._record_base[record] + block * self.n_channels + channel] = new
+            return
+        column = self._column[record][channel]
+        if column < 0:
+            self._own_subs[(record, channel)][block] = new
+        else:
+            self._grid[self._record_base[record] + block * self._stride[record] + column] = new
+        self.subblocks[new.index] = new                 # numbered by its place in the stream
 
     def _check_sample_counts(self) -> None:
         for r, blocks in enumerate(self.blocks_per_record):
             for b, ticks in enumerate(blocks):
                 for ch in range(self.n_channels):
+                    if self._column is not None and self._column[r][ch] < 0:
+                        continue
                     sb = self.get(r, b, ch)
                     if sb.n_samples % ticks and ticks % sb.n_samples:
                         raise BlocksFormatError(
                             f"record {r} block {b} channel {ch}: {sb.n_samples} samples for {ticks} ticks")
+            if self._own_ticks:
+                # a block of its own holds exactly the samples its entry in the block index counts
+                for ch in range(self.n_channels):
+                    key = (r, ch)
+                    for b, (sb, n) in enumerate(zip(self._own_subs.get(key, ()), self._own_ticks.get(key, ()))):
+                        if sb.n_samples != n:
+                            raise BlocksFormatError(f"record {r} block {b} channel {ch}: {sb.n_samples} samples "
+                                                    f"where the block index counts {n}")
 
     def get(self, record: int, block: int, channel: int) -> SubBlock:
-        return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
+        """The sub-block of the channel's ``block``-th block in ``record``."""
+        if self._column is None:
+            return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
+        column = self._column[record][channel]
+        if column < 0:
+            return self._own_subs[(record, channel)][block]
+        return self._grid[self._record_base[record] + block * self._stride[record] + column]
 
     def channel_subblocks(self, record: int, channel: int) -> list[SubBlock]:
-        return [self.get(record, b, channel) for b in range(len(self.blocks_per_record[record]))]
+        return [self.get(record, b, channel) for b in range(self.n_blocks(record, channel))]
+
+    def n_blocks(self, record: int, channel: int) -> int:
+        """The channel's blocks in ``record``: the record's, or its own count for a channel below the tick rate."""
+        if self._column is not None and self._column[record][channel] < 0:
+            return len(self._own_subs[(record, channel)])
+        return len(self.blocks_per_record[record])
+
+    def has_own_blocks(self, record: int, channel: int) -> bool:
+        """True for a channel sampled below the tick rate, whose blocks are its own, not the record's."""
+        return self._column is not None and self._column[record][channel] < 0
+
+    def any_own_blocks(self) -> bool:
+        """Whether any channel has blocks of its own in any record (the per-record questions can then be skipped)."""
+        return bool(self._own_rate)
+
+    def _own(self, record: int, channel: int) -> Optional[tuple[int, int]]:
+        """``(rate, tick rate)`` in lowest terms for a channel with blocks of its own in ``record``, else None."""
+        return self._own_rate.get((record, channel)) if self._own_rate else None
 
     def channel_dtype(self, channel: int) -> str:
         """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``
@@ -323,23 +452,73 @@ class SubBlockIndex:
         if channel not in memo:
             memo[channel] = "int16"
             for r in range(len(self.blocks_per_record)):
-                if any(self.get(r, b, channel).is_float for b in range(len(self.blocks_per_record[r]))):
+                if any(self.get(r, b, channel).is_float for b in range(self.n_blocks(r, channel))):
                     memo[channel] = "float32"
                     break
         return memo[channel]
 
     def samples_per_tick(self, record: int, channel: int) -> float:
         """Sampling rate of the channel relative to the record's tick rate."""
+        if self._own_rate:                      # (spelt out: this and the next run for every curve and read)
+            own = self._own_rate.get((record, channel))
+            if own is not None:
+                return own[0] / own[1]
         blocks = self.blocks_per_record[record]
         if not blocks:
             return 1.0
         sb = self.get(record, 0, 0 if self.n_channels == 0 else channel)
         return sb.n_samples / blocks[0]
 
+    def stored_samples(self, record: int, channel: int) -> int:
+        """The samples the channel's sub-blocks in ``record`` hold."""
+        return sum(sb.n_samples for sb in self.channel_subblocks(record, channel))
+
     def tick_to_sample(self, record: int, channel: int, tick: int) -> int:
-        """Number of the channel's samples before ``tick`` (rounded; every channel of
-        the files seen so far is sampled at the tick rate)."""
-        return int(round(tick * self.samples_per_tick(record, channel)))
+        """Number of the channel's samples before ``tick``.  On the record's blocks: the tick times the
+        samples per tick, rounded (as before; every such channel of the files seen has one sample per tick).
+        With blocks of its own, at ``rate`` against the tick rate: sample *k* is taken at tick
+        ``k * tick_rate / rate`` (as in a LabChart for Mac document, ``docs/MAC_FORMAT.md`` §4; inferred,
+        FORMAT.md §4.4), so the samples before ``tick`` number ``ceil(tick * rate / tick_rate)``, never more than
+        are stored (such a channel can end a few samples short of the record)."""
+        own = self._own_rate.get((record, channel)) if self._own_rate else None
+        if own is None:
+            return int(round(tick * self.samples_per_tick(record, channel)))
+        num, den = own
+        return max(0, min(-(-int(tick) * num // den), int(self.sample_bounds(record, channel)[-1])))
+
+    def sample_bounds(self, record: int, channel: int) -> np.ndarray:
+        """The first sample of each of the channel's blocks in ``record`` and the end of the last (int64,
+        ``n_blocks + 1`` values; computed once and read-only, and shared by the channels of a record that
+        store a sample per tick)."""
+        own = self._own_rate.get((record, channel)) if self._own_rate else None
+        spt = 1.0 if own is not None else self.samples_per_tick(record, channel)
+        key = (record, -1) if own is None and spt == 1.0 else (record, channel)
+        memo = self.__dict__.setdefault("_bounds_memo", {})
+        got = memo.get(key)
+        if got is None:
+            if own is not None:
+                subs = self._own_subs[(record, channel)]
+                counts = np.fromiter((sb.n_samples for sb in subs), dtype=np.int64, count=len(subs))
+                got = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(counts)])
+            else:
+                ticks = np.cumsum([0] + self.blocks_per_record[record], dtype=np.int64)
+                if spt != 1.0:
+                    ticks = np.array([int(round(int(t) * spt)) for t in ticks], dtype=np.int64)
+                got = ticks
+            got.setflags(write=False)
+            memo[key] = got
+        return got
+
+    def block_tick_scale(self, record: int, channel: int) -> float:
+        """Record ticks per tick the channel's block index counts: 1 where the channel's blocks are
+        the record's, ``tick_rate / rate`` for a channel with blocks of its own."""
+        own = self._own_rate.get((record, channel)) if self._own_rate else None
+        return 1.0 if own is None else own[1] / own[0]
+
+    def block_width_ticks(self, record: int, channel: int) -> float:
+        """The record ticks a full block of the channel spans: ``BLOCK_TICKS`` for the record's
+        blocks, ``BLOCK_TICKS * tick_rate / rate`` for blocks of the channel's own."""
+        return BLOCK_TICKS * self.block_tick_scale(record, channel)
 
     def has_data(self, channel: int) -> bool:
         """Every channel of a ``.adicht`` file stores its samples."""
