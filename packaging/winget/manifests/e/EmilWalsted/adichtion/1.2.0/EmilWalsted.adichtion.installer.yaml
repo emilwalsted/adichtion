@@ -1,18 +1,18 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
 
 PackageIdentifier: EmilWalsted.adichtion
-PackageVersion: 1.1.0
+PackageVersion: 1.2.0
 InstallerType: msi
 UpgradeBehavior: install
 FileExtensions:
 - adicht
-ReleaseDate: 2026-11-17
+ReleaseDate: 2026-12-08
 AppsAndFeaturesEntries:
 - UpgradeCode: '{5203AE25-974E-51B6-831E-BB546B20B35D}'
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/emilwalsted/adichtion/releases/download/v1.1.0/adichtion-1.1.0.msi
-  InstallerSha256: E60F45586687015FFFC9E31CD3B9790C50801FEC1EE7F022A7FFE39A5E2DE796
-  ProductCode: '{CDF34BD8-96BA-4799-B7E1-DA2419D1E6EB}'
+  InstallerUrl: https://github.com/emilwalsted/adichtion/releases/download/v1.2.0/adichtion-1.2.0.msi
+  InstallerSha256: A4FC169EB3DD8D22C769EDD26CC1BAAEB4258E87C4D3BFC0EDFFC76A3623062A
+  ProductCode: '{00935427-FB85-4427-8787-173CBEE19032}'
 ManifestType: installer
 ManifestVersion: 1.12.0

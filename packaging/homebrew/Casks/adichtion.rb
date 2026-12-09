@@ -1,6 +1,6 @@
 cask "adichtion" do
-  version "1.1.0"
-  sha256 "831bb1ceaa776aa7ff43ed789edcdcb004e2a40bedf7ff2f8ddeca855a17ef10"
+  version "1.2.0"
+  sha256 "c6c0b8359c252235b36f7a545c708596c8b3a648820414b50743838efd2f8367"
 
   url "https://github.com/emilwalsted/adichtion/releases/download/v#{version}/adichtion-#{version}.dmg"
   name "adichtion"

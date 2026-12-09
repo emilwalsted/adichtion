@@ -3,13 +3,13 @@
     "buildsystem": "simple",
     "build-commands": [
         "pip3 uninstall -y numpy",
-        "pip3 install --verbose --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-deps --no-build-isolation \"adichtion==1.1.0\" \"numpy==2.2.6\" \"opencv-python-headless==4.12.0.88\" \"imageio-ffmpeg==0.8.1\" \"pyqtgraph==0.14.0\" \"colorama==0.4.6\" \"openpyxl==3.1.5\" \"et-xmlfile==2.0.0\""
+        "pip3 install --verbose --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-deps --no-build-isolation \"adichtion==1.2.0\" \"numpy==2.2.6\" \"opencv-python-headless==4.12.0.88\" \"imageio-ffmpeg==0.8.1\" \"pyqtgraph==0.14.0\" \"colorama==0.4.6\" \"openpyxl==3.1.5\" \"et-xmlfile==2.0.0\""
     ],
     "sources": [
         {
             "type": "file",
-            "url": "https://files.pythonhosted.org/packages/b4/d7/d0411cfb187470e0b6a12a9c849773d6d9a11ca0ad4bbbeaff948043c9b5/adichtion-1.1.0-py3-none-any.whl",
-            "sha256": "2e968180e3fadaca259425b8996d25f2334c8b4dfe484a9d97f113642d6b20f9"
+            "url": "https://files.pythonhosted.org/packages/e9/98/c2c5cee8ed8730a508c77f9729079cb7b788fab359aaf048625edc824afe/adichtion-1.2.0-py3-none-any.whl",
+            "sha256": "3fffbed5e2ba47990a94eaaa2711198b258251f9c6f611062f87277ac8eb89f8"
         },
         {
             "type": "file",
