@@ -27,10 +27,12 @@ formatted with ``%.7g`` like LabChart's 7 significant digits.  Time is
 seconds from the record start.
 
 A table holds its channels at their common sampling rate.  When the channels
-chosen have different rates (the slow inputs of a LabChart for Mac document),
-the table has a row per tick and the slower channels are up-sampled as
-LabChart's own export does (:meth:`adichtion.Record.read_ticks`);
-:func:`upsampling_notice` says so in a sentence for the user.
+chosen have different rates (the slow inputs of a LabChart for Mac document, or
+``.adicht`` channels sampled below the tick rate), the table has a row per tick
+and the slower channels are up-sampled as LabChart's own export does for a
+LabChart for Mac document (:meth:`adichtion.Record.read_ticks`; for a ``.adicht``
+file that rule is inferred, ``docs/FORMAT.md`` §4.4); :func:`upsampling_notice`
+says so in a sentence for the user.
 
 Text and CSV are formatted a block of rows at a time (one ``%``-format over the whole
 block, not one call per value) and Excel sheets are streamed as XML; both give exactly the
@@ -102,8 +104,8 @@ def _fmt(v: float, decimal: str) -> str:
 def table_plan(record: Record, channels: Sequence[int]) -> tuple[float, dict[int, float]]:
     """The sampling rate of one table of ``channels`` from ``record``, and the channels it
     up-samples (channel -> its own rate).  Channels that share a rate keep it; with several
-    rates the table has a row per tick and the slower channels are up-sampled the way
-    LabChart's own export does (:meth:`Record.read_ticks`)."""
+    rates the table has a row per tick and the slower channels are up-sampled by
+    :meth:`Record.read_ticks`."""
     missing = [c + 1 for c in channels if not record.file.has_data(c)]
     if missing:
         raise ValueError(f"channel(s) {', '.join(map(str, missing))} are not stored in this file "
@@ -149,18 +151,37 @@ def upsampling_notice(f: AdichtFile, selections: Sequence[Selection], channels: 
     if odd:
         one = len(odd) == 1
         return (f"Channel{'' if one else 's'} {_channel_list([c + 1 for c in odd])} cannot share a table with channels "
-                f"at another rate: the tick rate is not a whole multiple of {'its' if one else 'their'} rate, so "
-                f"{'it' if one else 'they'} cannot be up-sampled. Export {'it' if one else 'them'} on "
-                f"{'its' if one else 'their'} own.")
+                f"at another rate: the tick rate is not a whole multiple of {'its rate' if one else 'their rates'}, so "
+                f"{'it' if one else 'they'} cannot be up-sampled. "
+                + ("Export it on its own." if one else
+                   "Export each of them on its own, or only with channels at the same rate."))
     targets = sorted({f.records[s.record].tick_rate_hz for s in selections})
     by_rate: dict[float, list[int]] = {}
     for c, r in up.items():
         by_rate.setdefault(r, []).append(c + 1)
     what = "; ".join(f"channel{'s' if len(chs) > 1 else ''} {_channel_list(chs)} from {r:g} Hz"
                      for r, chs in sorted(by_rate.items(), reverse=True))
-    return (f"Up-sampled to {' and '.join(f'{t:g}' for t in targets)} Hz so that all channels share one table: {what} "
-            "(linear interpolation between the stored samples, rounded to whole ADC counts, "
-            "as LabChart's own export does).")
+    to = " and ".join(f"{t:g}" for t in targets)
+    # ADC counts are rounded to whole counts, floating-point samples are not (decimate.upsample_like_labchart); a
+    # channel's data type is each record's own (docs/FORMAT.md §3.4), so the records exported are asked
+    dtypes = {_record_dtype(f, s.record, c) for s in selections for c in table_plan(f.records[s.record], channels)[1]}
+    rounding = ("" if "int16" not in dtypes else ", rounded to whole ADC counts" if "float32" not in dtypes else
+                "; ADC counts are rounded to whole counts, floating-point values are not")
+    if f.kind == "mac":
+        return (f"Up-sampled to {to} Hz so that all channels share one table: {what} "
+                f"(linear interpolation between the stored samples{rounding}, as LabChart's own export does).")
+    # LabChart's rule is verified on LabChart for Mac documents only (docs/MAC_FORMAT.md §4); for a .adicht channel
+    # sampled below the tick rate it is inferred (docs/FORMAT.md §4.4).  The caveat comes right after "Up-sampled to
+    # N Hz": the status bar shows the notice after "Exported N rows to <path>." on one line and cuts off the rest.
+    return (f"Up-sampled to {to} Hz by a rule not yet checked for .adicht files (LabChart's export follows it for "
+            f"LabChart for Mac documents), so that all channels share one table: {what} "
+            f"(linear interpolation between the stored samples{rounding}).")
+
+
+def _record_dtype(f: AdichtFile, record: int, channel: int) -> str:
+    """A channel's data type in one record: its channel entry's (the file's for a legacy parse)."""
+    cr = f.channel_record(record, channel)
+    return cr.dtype if cr is not None else f.index.channel_dtype(channel)
 
 
 def can_upsample(record: Record, channel: int) -> bool:

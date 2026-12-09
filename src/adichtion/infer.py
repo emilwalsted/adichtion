@@ -412,17 +412,41 @@ def _fit_rms(rec: Record, channel: int, source: int, start: int, stop: int, y_st
 
 # ----------------------------------------------------------------------------- driver
 
+# fewer ticks or fewer of a channel's samples than this in the range: nothing is tested (``adichtion infer`` says so)
+_MIN_SAMPLES = 100
+
+
+def _comparable(rec: Record, channel: int, start: int, stop: int,
+                sources: Optional[Sequence[int]] = None) -> list[int]:
+    """The channels :func:`infer_channel` tests ``channel`` against over ticks ``[start, stop)``.  A calculation
+    goes sample for sample, so a source must be stored at the target's rate, with as many samples in the range
+    (channels below the tick rate count their own, docs/FORMAT.md §4.4).  ``adichtion infer`` asks it too."""
+    f: AdichtFile = rec.file
+    lo, hi = max(0, start), min(stop, rec.ticks)
+    spt = rec.samples_per_tick(channel)
+
+    def count(c: int) -> int:
+        return rec.tick_to_sample(hi, c) - rec.tick_to_sample(lo, c)
+
+    n = count(channel)
+    return [c for c in (sources if sources is not None else range(f.n_channels))
+            if c != channel and f.has_data(c) and rec.samples_per_tick(c) == spt and count(c) == n]
+
+
 def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_000,
                   sources: Optional[Sequence[int]] = None, rms_max_window: int = 4000) -> list[Hypothesis]:
     """Test the standard calculations for ``channel`` against the other channels
-    of ``rec`` over ticks ``[start, start+length)``; best hypotheses first."""
+    of ``rec`` over ticks ``[start, start+length)``; best hypotheses first.  Nothing is
+    tested (the list is empty) when the range holds fewer than 100 ticks or 100 of the
+    channel's samples (none for a channel the file does not store), or when no other channel
+    is stored at its rate with as many samples (:func:`_comparable`)."""
     f: AdichtFile = rec.file
     n_ch = f.n_channels
     stop = min(rec.ticks, start + length)
-    if stop - start < 100:
+    if stop - start < _MIN_SAMPLES:
         return []
     y_stored = rec.read_raw(channel, start, stop).astype(np.float64)
-    if len(y_stored) < 100:                 # also a channel without stored samples
+    if len(y_stored) < _MIN_SAMPLES:        # also a channel without stored samples
         return []
     # a channel not stored at every tick (a .adicht channel sampled below the tick rate, docs/FORMAT.md §4.4,
     # or a Mac document's channel kept every n-th tick) is compared at its own rate; the tests that take a
@@ -432,13 +456,9 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
     q = _quantisation(rec, channel, y_stored)
     tol = 8 * q
     names = {c: f"Ch{c + 1}" for c in range(n_ch)}
-    # a calculation goes sample for sample: a source must be stored at the target's rate, with as many
-    # samples in the range (channels below the tick rate count their own, docs/FORMAT.md §4.4)
-    spt = rec.samples_per_tick(channel)
-    others = [c for c in (sources if sources is not None else range(n_ch))
-              if c != channel and f.has_data(c) and rec.samples_per_tick(c) == spt]
+    others = _comparable(rec, channel, start, stop, sources)
     phys = {c: rec.read(c, start, stop) for c in others}
-    others = [c for c in others if len(phys[c]) == len(y)]
+    others = [c for c in others if len(phys[c]) == len(y)]      # as read: the counts above say the same
     phys = {c: phys[c] for c in others}
     is_raw = {c: f.index.channel_dtype(c) == "int16" for c in others}
     raw_lsb = {c: (_phys_scale(rec, c) if is_raw[c] else 0.0) for c in others}

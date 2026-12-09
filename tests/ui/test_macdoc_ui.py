@@ -62,6 +62,14 @@ def test_channel_and_export_dialogs_grey_out_what_is_not_stored(qapp, window, ma
     ex.rb_file.setChecked(True)
     assert ex._rows() == sum(r.ticks for r in mac_doc["records"])
     assert "Up-sampled to 4000 Hz" in ex.note.text() and "channels 3-5 from 100 Hz" in ex.note.text()
+    # after a sentence that ends with a full stop, one full stop before the notice
+    from adichtion.ui.export_dialog import FORMATS
+    i0 = ex.format.currentIndex()
+    ex.format.setCurrentIndex([fmt for _label, fmt, _ext in FORMATS].index("csv"))
+    ex.cb_header.setChecked(False)
+    assert "column titles.\nUp-sampled to 4000 Hz" in ex.note.text() and ".." not in ex.note.text()
+    ex.cb_header.setChecked(True)
+    ex.format.setCurrentIndex(i0)
     ex.rb_pick.setChecked(True)
     for c in (0, 4):
         ex.boxes[c].setChecked(False)                  # only the slow channels: their own rate, no note

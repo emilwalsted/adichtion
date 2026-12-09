@@ -381,16 +381,20 @@ every such block must hold exactly the samples its entry counts (§9.2).
 
 Sample *k* of such a channel is taken to be at tick `k × tick rate / rate`, as
 in a LabChart for Mac document (`MAC_FORMAT.md` §4), so the samples before tick
-*t* number `ceil(t × rate / tick rate)`, never more than are stored. The channel
-can end a few samples short of the record (10798 where 10800 would fit: the
-last at tick 10,797,000 of 10,799,784): up-sampled to the tick rate
-(`Record.read_ticks`, an export with channels at both rates) its last value is
-held to the end of the record, which is adichtion's choice (LabChart's own
-export of such a channel has not been seen). A record in which such a channel
-stores no sample at all reads as empty, and up-sampled as NaN. Up-sampling
-needs the tick rate to be a whole multiple of the channel's rate: `read_ticks`
-refuses another rate, and an export that would need it tells the user to
-export that channel on its own.
+*t* number `ceil(t × rate / tick rate)`, never more than are stored. Up-sampled
+to the tick rate (`Record.read_ticks`, an export with channels at both rates),
+such a channel follows the rule LabChart's export follows for the slow channels
+of a LabChart for Mac document (`MAC_FORMAT.md` §4: linear interpolation, ADC
+counts rounded to whole counts half away from zero; floating-point samples,
+which a Mac document does not store, are not rounded). For a `.adicht` channel
+this is inferred: LabChart's own export of such a channel has not been seen.
+The channel can end a few samples short of the record (10798 where 10800 would
+fit: the last at tick 10,797,000 of 10,799,784): up-sampled, its last value is
+held to the end of the record, which is adichtion's choice. A record in which
+such a channel stores no sample at all reads as empty, and up-sampled as NaN.
+Up-sampling needs the tick rate to be a whole multiple of the channel's rate:
+`read_ticks` refuses another rate, and an export that would need it tells the
+user to export that channel on its own.
 
 The scan of §3, the fallback for a Map stream that does not follow the
 grammar, knows no channel rates. It refuses such a file when the sub-blocks do
@@ -485,9 +489,9 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
 * Channels sampled below the tick rate (§4.4) are known from one user's
   report only. Where LabChart puts their blocks in the `Blocks_0` chain, how a
   channel with more than 16000 samples in a record is split into blocks (no
-  such channel has been seen), the alignment of their samples to the ticks and
-  how many samples LabChart stores at the end of a record have not been
-  checked against a file here.
+  such channel has been seen), the alignment of their samples to the ticks, how
+  many samples LabChart stores at the end of a record and how LabChart's own
+  export up-samples such a channel have not been checked against a file here.
 * The `IncMap` stream (empty in all files) and the settings streams of v29
   files (display scales, hardware channel map, Data Pad) are not read. A v29
   file with calculated channels has not been seen; when one turns up,

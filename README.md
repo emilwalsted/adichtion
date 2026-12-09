@@ -120,11 +120,12 @@ them, with the block labels and comment flags in a strip above the channels.
 * *Export…* writes the whole file, the block under the cursor or the selected
   interval as LabChart-style text, CSV, a tab-separated table, an Excel workbook or a MATLAB file, for the channels
   shown, all channels or a choice. Channels of different sampling rates share
-  one table at the tick rate, the slower ones up-sampled as LabChart's own
-  export does (verified for LabChart for Mac documents; a `.adicht` channel
-  sampled below the tick rate follows the same rule, its last sample held to
-  the end of the record); a channel whose rate the tick rate is not a whole
-  multiple of is exported on its own. The dialog says which.
+  one table at the tick rate, the slower ones up-sampled by the rule LabChart's
+  own export follows for LabChart for Mac documents (verified there; for a
+  `.adicht` channel sampled below the tick rate it is not yet checked, and
+  holding its last sample to the end of the block is adichtion's choice); a
+  channel whose rate the tick rate is not a whole multiple of cannot share such
+  a table and has to be exported on its own. The dialog says which.
 
 The traces are drawn from the file's own per-block min/max index first and
 refined from the decoded samples in a worker thread, so a 300 MB file pans

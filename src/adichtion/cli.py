@@ -405,7 +405,8 @@ def cmd_verify(a: argparse.Namespace) -> None:
             sys.exit("error: the export has no rows of data")
         try:
             # the table the export would have: the channels' own rate, or a row per tick with the slower
-            # channels up-sampled when their rates differ (what LabChart writes too)
+            # channels up-sampled when their rates differ (as adichtion's export writes it; a LabChart text
+            # export of channels at two rates has not been seen)
             rate, up = table_plan(rec, channels)
         except ValueError as exc:
             sys.exit(f"error: {exc}")
@@ -472,10 +473,44 @@ def cmd_strings(a: argparse.Namespace) -> None:
             print(f"{off:#08x}  {s[:120]!r}")
 
 
+def _no_hypothesis(f: AdichtFile, rec, channel: int, ticks: int) -> str:
+    """Why `adichtion infer` lists no hypothesis for ``channel`` over the first ``ticks`` ticks of ``rec``: what
+    made `infer_channel` test nothing, or that nothing it tested matched (and that the channels it could compare
+    with are constant there, when they are)."""
+    from .infer import _MIN_SAMPLES, _comparable    # infer_channel's own limit and sources
+    if not f.has_data(channel):
+        d = f.channel_definition(channel)
+        return "not stored in this file" + (f" (calculated: {d})" if d else "")
+    total = rec.n_samples(channel)
+    if total == 0:
+        return f"no samples in record {rec.index + 1}"
+    got = rec.tick_to_sample(ticks, channel)
+    if got < _MIN_SAMPLES:
+        more = ("" if ticks >= rec.ticks else "; raise --samples" if total >= _MIN_SAMPLES
+                else f"; the record holds {total}")
+        return (f"only {got} sample{'' if got == 1 else 's'} in the ticks analysed: too few to test "
+                f"(it takes {_MIN_SAMPLES}{more})")
+    if ticks < _MIN_SAMPLES:                        # only a channel with more samples than ticks gets here
+        return f"only {ticks} ticks analysed: too few to test (it takes {_MIN_SAMPLES})"
+    comparable = _comparable(rec, channel, 0, ticks)
+    if not comparable:
+        return (f"nothing to compare it with: no other channel is stored at its rate "
+                f"({rec.sample_rate_hz(channel):g} Hz) with as many samples in the ticks analysed")
+    if all(np.ptp(rec.read(c, 0, ticks)) == 0 for c in comparable):     # the linear tests skip a constant source
+        one = len(comparable) == 1
+        more = "; raise --samples" if ticks < rec.ticks else ""
+        return (f"no hypothesis matched: the other channel{'' if one else 's'} stored at its rate "
+                f"({', '.join(f'Ch{c + 1}' for c in comparable)}) {'is' if one else 'are'} constant in the ticks "
+                f"analysed{more}")
+    return "no hypothesis matched (not a standard calculation of the other channels, or its inputs are not in the file)"
+
+
 def cmd_infer(a: argparse.Namespace) -> None:
     """Test the standard LabChart calculations against the calculated channels of one record."""
     from .infer import infer_record
 
+    if a.samples < 1:
+        sys.exit("error: --samples must be at least 1")
     with _open(a.file) as f:
         if not 1 <= a.record <= len(f.records):
             sys.exit(f"error: record {a.record} does not exist (file has {len(f.records)})")
@@ -491,9 +526,11 @@ def cmd_infer(a: argparse.Namespace) -> None:
         elif not results:
             print("no calculated (float32) channels in this file; use --all or --channels to test raw channels")
         for c, hyps in results.items():
-            print(f"Ch{c + 1} {f.channel_titles[c]!r} ({f.index.channel_dtype(c)}, {rec.value_label(c) or 'stored units'}):")
+            kind = (f" ({f.index.channel_dtype(c)}, {rec.value_label(c) or 'stored units'})"
+                    if f.has_data(c) and rec.n_samples(c) else "")
+            print(f"Ch{c + 1} {f.channel_titles[c]!r}{kind}:")
             if not hyps:
-                print("    no hypothesis matched (not a standard calculation of the other channels, or its inputs are not in the file)")
+                print(f"    {_no_hypothesis(f, rec, c, n)}")
             for h in hyps[: a.top]:
                 print(f"    {h}")
 

@@ -172,7 +172,7 @@ no marker byte; used for tiny blocks (5 samples seen).
 - the EMG channels (every tick) are identical to the export's int16 counts;
 - the decimated channels are identical to every 40th sample of the export;
   the export's samples in between are LabChart's own up-sampling to the tick
-  rate (close to a rounded linear interpolation: 85 % agree), not stored data;
+  rate (the rule below), not stored data;
 - the one exception is a channel that the export holds as a processed float32
   channel (0.998 correlation with a 5-sample moving average of the document's
   raw samples): the document was changed back to the raw input later.

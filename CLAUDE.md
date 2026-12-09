@@ -175,9 +175,14 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `<target>.part` and renames it when complete; `export_selections(progress=, stale=)` raises `ExportCancelled`.
 - Export of channels with different rates: one table at the tick rate, slower
   channels up-sampled by LabChart's own rule (`Record.read_ticks`,
-  `decimate.upsample_like_labchart`: linear, whole counts half away from zero,
-  last sample held; 99.998 % identical to the WinChart exports), and the user is
-  told (`export.upsampling_notice` in the CLI, the dialog and the status bar).
+  `decimate.upsample_like_labchart`: linear, ADC counts rounded to whole counts
+  half away from zero, floating-point samples unrounded (adichtion's choice: a
+  Mac document stores none), last sample held; 99.998 % identical to the
+  WinChart exports), and the user is told (`export.upsampling_notice` in the
+  CLI, the dialog and the status bar).
+  The rule is verified on LabChart for Mac documents only: for a `.adicht` channel
+  below the tick rate it is inferred, holding its last sample past that sample's
+  interval is adichtion's choice, and the notice says it is not checked.
 - `pytest` without the viewer tests takes about a minute (measured 2026-11-15; the
   quick fuzz runs in `tests/test_fuzz.py` are about 20 s of it); the inference tests
   build their own synthetic document with derived channels, the viewer tests

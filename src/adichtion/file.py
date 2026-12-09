@@ -922,10 +922,12 @@ class Record:
     def read_ticks(self, channel: int, start: int = 0, stop: Optional[int] = None, units: bool = True) -> np.ndarray:
         """One value per tick in ``[start, stop)``, as float64 like :meth:`read`.  A channel
         stored at every tick is read as it is; one stored at every *d*-th tick is
-        up-sampled the way LabChart's own export does (:func:`decimate.upsample_like_labchart`:
-        linear interpolation, ADC counts rounded to whole counts, the last sample held, also
-        over the ticks after it: a ``.adicht`` channel below the tick rate can end a few samples
-        short of the record).  NaN for a record in which such a channel has no sample at all."""
+        up-sampled the way LabChart's own export does for a LabChart for Mac document
+        (:func:`decimate.upsample_like_labchart`: linear interpolation, ADC counts rounded to
+        whole counts, the last sample held).  For a ``.adicht`` channel below the tick rate the
+        rule is inferred, and holding its last sample over the ticks after it (it can end a few
+        samples short of the record) is adichtion's choice.  NaN for a record in which such a
+        channel has no sample at all."""
         stop = self.ticks if stop is None else min(stop, self.ticks)
         start = max(0, start)
         spt = self.samples_per_tick(channel)

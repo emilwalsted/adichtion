@@ -336,12 +336,9 @@ class ExportDialog(QDialog):
             text += ", " + ("the header repeated at every block" if self.fmt() == "txt" else "with a block column first (RespMech reads the first block only: export one block at a time for it)")
         if not self.cb_header.isChecked() and self.cb_header.isEnabled() and self.fmt() in ("csv", "tsv", "xlsx"):
             text += ". Without the header line RespMech takes the first row of data as column titles."
-        note = self.upsampling_note()
-        if note:
-            text += ".\n" + note
-        vnote = self._video_note()
-        if vnote:
-            text += ".\n" + vnote
+        for extra in (self.upsampling_note(), self._video_note()):      # no second full stop after a sentence
+            if extra:
+                text += ("\n" if text.endswith(".") else ".\n") + extra
         self.note.setText(text)
 
     def _video_note(self) -> str:

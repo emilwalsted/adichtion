@@ -5,6 +5,27 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
+  LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command
+  line, the export dialog and the status bar) now says right after "Up-sampled to N Hz" that the rule is not yet
+  checked for `.adicht` files, and it no longer says that floating-point samples are rounded to whole ADC counts:
+  they are interpolated without rounding, and a table with both says which are rounded (the data type is taken from
+  each record exported). The README, docs/FORMAT.md §4.4 and the docstrings of `Record.read_ticks` and
+  `decimate.upsample_like_labchart` say the same.
+- For channels at rates the tick rate is not a whole multiple of, the notice now says to export each of them on its
+  own, or only with channels at the same rate: two such channels at different rates exported together were refused
+  again. The export dialog no longer shows a double full stop before the notice or the video note.
+- `adichtion infer` says why it tested nothing for a channel: the file does not store it (a channel asked for with
+  `--channels`; a LabChart for Mac document's definition of it is shown), the record holds no sample of it, the ticks
+  analysed hold fewer than 100 of its samples, or no other channel is stored at its rate with as many samples to
+  compare it with. It said "no hypothesis matched" in each case; when the channels it could compare with are constant
+  in the ticks analysed, it now says that too. Its heading for a channel without samples in the record no longer shows
+  a data type and units, and `--samples` below 1 is refused.
+- docs/MAC_FORMAT.md §4 no longer puts the agreement of LabChart's up-sampling with a rounded linear interpolation at
+  85 %: the figure was written before the rule below it was pinned down and verified (99.998 %).
+
 ## [1.2.0] – 2026-12-08
 
 `.adicht` files in which some channels are sampled below the tick rate, laid out as in the LabChart 8 for Windows file

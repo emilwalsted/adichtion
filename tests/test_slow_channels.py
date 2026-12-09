@@ -170,8 +170,10 @@ def test_reads_across_the_end_of_a_block_of_its_own(slow_file):
 
 
 def _labchart_upsample(x: np.ndarray, d: int, start: int, stop: int) -> np.ndarray:
-    """LabChart's rule, stated on its own: linear between two samples, rounded to whole counts half
-    away from zero; after the last sample its value is held."""
+    """The rule LabChart's export follows for a LabChart for Mac document (docs/MAC_FORMAT.md §4), stated on its
+    own: linear between two samples, rounded to whole counts half away from zero; after the last sample its value
+    is held (past that sample's interval, for a .adicht channel that ends short of its record, by adichtion's
+    choice)."""
     out = []
     for t in range(start, stop):
         k, j = divmod(t, d)
@@ -287,6 +289,39 @@ def test_a_float_channel_below_the_tick_rate_with_unpacked_blocks(tmp_path):
             nxt = np.minimum(k + 1, len(x) - 1)
             want = np.where(k + 1 >= len(x), x[k], x[k] + (x[nxt] - x[k]) * (np.arange(rec.ticks) - 2 * k) / 2)
             assert np.array_equal(rec.read_ticks(1, units=False), want)
+        note = upsampling_notice(f, [Selection(0, 0, 1000)], [0, 1])      # floating point: nothing is rounded
+        assert note.endswith("so that all channels share one table: channel 2 from 500 Hz (linear interpolation "
+                             "between the stored samples).")
+
+
+def test_the_notice_says_which_values_are_rounded(tmp_path, monkeypatch):
+    """ADC counts are rounded to whole counts and floating-point values are not; the data type is each record's own
+    (docs/FORMAT.md §3.4), so the notice asks the records exported."""
+    import dataclasses
+    rng = np.random.default_rng(7)
+    records = []
+    for _ in range(2):
+        r = SynthRecord(20_000)
+        r.data = {0: np.cumsum(rng.integers(-9, 10, 20_000)), 1: np.cumsum(rng.integers(-9, 10, 2000)),
+                  2: (np.cumsum(rng.integers(-30, 31, 2000)) / 64.0).astype(np.float32)}
+        records.append(r)
+    path = tmp_path / "counts_and_floats.adicht"
+    write_synthetic(path, [SynthChannel("Fast"), SynthChannel("Slow", rate_hz=100),
+                           SynthChannel("SlowCalc", "float32", rate_hz=100)], records, tick_rate=1000)
+    with AdichtFile(str(path)) as f:
+        both = upsampling_notice(f, [Selection(0, 0, 1000)], [0, 1, 2])
+        assert both.endswith("channels 2, 3 from 100 Hz (linear interpolation between the stored samples; ADC counts "
+                             "are rounded to whole counts, floating-point values are not).")
+        counts, floats = (f.records[0].read_ticks(c, 0, 1000, units=False) for c in (1, 2))
+        assert np.array_equal(counts, np.round(counts)) and not np.array_equal(floats, np.round(floats))
+        # channel 2 stored as floating-point values in the second record only: an export of the first rounds it all
+        real = f.channel_record
+        monkeypatch.setattr(f, "channel_record", lambda r, c: (dataclasses.replace(real(r, c), dtype="float32")
+                                                                if (r, c) == (1, 1) else real(r, c)))
+        assert upsampling_notice(f, [Selection(0, 0, 1000)], [0, 1]).endswith(", rounded to whole ADC counts).")
+        assert upsampling_notice(f, [Selection(1, 0, 1000)], [0, 1]).endswith("between the stored samples).")
+        assert upsampling_notice(f, [Selection(0, 0, 1000), Selection(1, 0, 1000)], [0, 1]).endswith(
+            "floating-point values are not).")
 
 
 # -- the Map stream: what the parser refuses ------------------------------------------------------
@@ -394,6 +429,12 @@ def test_an_export_with_the_tick_rate_up_samples_the_slow_channels(slow_file, tm
         sel = [Selection(0, 159_990, 160_030)]
         note = upsampling_notice(f, sel, list(range(5)))
         assert note is not None and "channels 2, 3 from 100 Hz; channel 5 from 4 Hz" in note
+        # LabChart's rule is verified on LabChart for Mac documents only: for a .adicht file the notice says so right
+        # after "Up-sampled to 1000 Hz", before what the status bar cuts off
+        assert note == ("Up-sampled to 1000 Hz by a rule not yet checked for .adicht files (LabChart's export follows "
+                        "it for LabChart for Mac documents), so that all channels share one table: channels 2, 3 from "
+                        "100 Hz; channel 5 from 4 Hz (linear interpolation between the stored samples, rounded to "
+                        "whole ADC counts).")
         out = tmp_path / "all.csv"
         assert export_selections(f, sel, list(range(5)), out, fmt="csv") == 40
         table = np.genfromtxt(out, delimiter=",", skip_header=1, usecols=range(6))
@@ -456,18 +497,26 @@ def test_a_comment_after_the_last_row_of_a_slow_table_goes_on_the_last_row(tmp_p
 
 
 def test_a_rate_that_does_not_divide_the_tick_rate_is_exported_on_its_own(tmp_path):
-    """Only whole-number ratios are up-sampled (LabChart's rule is known for those); the notice says so instead
-    of promising a table the export then refuses."""
+    """Only whole-number ratios are up-sampled (the rule LabChart's export follows for a LabChart for Mac document
+    is defined for those); the notice says so instead of promising a table the export then refuses."""
     rng = np.random.default_rng(4)
     r = SynthRecord(30_000)
-    r.data = {0: np.cumsum(rng.integers(-9, 10, 30_000)), 1: np.cumsum(rng.integers(-9, 10, 90))}     # 3 Hz
+    r.data = {0: np.cumsum(rng.integers(-9, 10, 30_000)), 1: np.cumsum(rng.integers(-9, 10, 90)),     # 3 Hz
+              2: np.cumsum(rng.integers(-9, 10, 210))}                                               # 7 Hz
     path = tmp_path / "three.adicht"
-    write_synthetic(path, [SynthChannel("Fast"), SynthChannel("Three", rate_hz=3)], [r], tick_rate=1000)
+    write_synthetic(path, [SynthChannel("Fast"), SynthChannel("Three", rate_hz=3), SynthChannel("Seven", rate_hz=7)],
+                    [r], tick_rate=1000)
     with AdichtFile(str(path)) as f:
         sel = [Selection(0, 0, 30_000)]
         assert np.array_equal(f.records[0].read_raw(1), r.data[1])
         note = upsampling_notice(f, sel, [0, 1])
         assert note is not None and note.startswith("Channel 2 cannot share a table") and "on its own" in note
+        assert "not a whole multiple of its rate" in note
+        # two of them at different rates cannot share a table either: each on its own
+        assert upsampling_notice(f, sel, [1, 2]) == (
+            "Channels 2, 3 cannot share a table with channels at another rate: the tick rate is not a whole multiple "
+            "of their rates, so they cannot be up-sampled. Export each of them on its own, or only with channels at "
+            "the same rate.")
         with pytest.raises(ValueError, match="export it on its own"):
             export_selections(f, sel, [0, 1], tmp_path / "both.csv", fmt="csv")
         assert not (tmp_path / "both.csv").exists()
@@ -475,8 +524,9 @@ def test_a_rate_that_does_not_divide_the_tick_rate_is_exported_on_its_own(tmp_pa
 
 
 def test_verify_compares_an_export_of_channels_at_two_rates(slow_file, tmp_path, capsys):
-    """A LabChart text export of channels at two rates has a row per tick, the slower ones up-sampled; `verify`
-    compares it with the same table (it crashed, or reported a mismatch for data that match)."""
+    """An export of channels at two rates (adichtion's own: a LabChart text export of such a file has not been
+    seen) has a row per tick, the slower ones up-sampled; `verify` compares it with the same table (it crashed, or
+    reported a mismatch for data that match)."""
     from adichtion.cli import main as cli_main
     path, _ = slow_file
     with AdichtFile(path) as f:
@@ -576,6 +626,51 @@ def test_inference_compares_a_slow_channel_with_channels_at_its_rate(slow_file):
         assert hyps and hyps[0].exact and hyps[0].sources == (SLOW + 1,) and hyps[0].description.startswith("2*Ch2")
         for h in infer_channel(rec, CALC):                  # the tick-rate channel: tick-rate sources only
             assert set(h.sources) <= {FAST + 1}
+
+
+def test_infer_says_why_it_tested_nothing(slow_file, capsys):
+    """A record without a sample of the channel, too few of its samples in the ticks analysed, or no other channel
+    at its rate to compare it with: `infer` says which, not that no hypothesis matched; --samples below 1 is
+    refused."""
+    from adichtion.cli import main as cli_main
+    path, _ = slow_file
+    cli_main(["infer", path, "--record", "4", "--channels", "2,5"])     # 300 ticks: 28 samples at 100 Hz, none at 4
+    out = capsys.readouterr().out
+    assert "only 28 samples in the ticks analysed: too few to test (it takes 100)" in out
+    assert "no samples in record 4" in out and "no hypothesis matched" not in out
+    cli_main(["infer", path, "--channels", "2", "--samples", "500"])
+    out = capsys.readouterr().out
+    assert "only 50 samples in the ticks analysed: too few to test (it takes 100; raise --samples)" in out
+    cli_main(["infer", path, "--record", "2", "--channels", "5", "--samples", "5000"])  # the record holds 40 of them
+    out = capsys.readouterr().out
+    assert "only 20 samples in the ticks analysed: too few to test (it takes 100; the record holds 40)" in out
+    cli_main(["infer", path, "--channels", "5"])                 # 800 samples, but the only channel at 4 Hz
+    out = capsys.readouterr().out
+    assert "nothing to compare it with: no other channel is stored at its rate (4 Hz)" in out
+    assert "no hypothesis matched" not in out
+    with pytest.raises(SystemExit) as e:
+        cli_main(["infer", path, "--samples", "0"])
+    assert "--samples must be at least 1" in str(e.value.code)
+
+
+def test_infer_says_when_the_channels_to_compare_with_are_constant(tmp_path, capsys):
+    """The tests in one or two channels skip a constant source: `infer` says that the channels it could compare
+    with are constant in the ticks analysed, where more ticks would change that."""
+    from adichtion.cli import main as cli_main
+    rng = np.random.default_rng(6)
+    r = SynthRecord(40_000)                                       # 400 samples at 10 Hz
+    flat_first = np.concatenate([np.full(200, 7), 7 + np.cumsum(rng.integers(-9, 10, 200))])
+    r.data = {0: np.cumsum(rng.integers(-9, 10, 40_000)), 1: np.cumsum(rng.integers(-9, 10, 400)), 2: flat_first}
+    path = str(tmp_path / "flat_first.adicht")
+    write_synthetic(path, [SynthChannel("Fast"), SynthChannel("A", rate_hz=10), SynthChannel("B", rate_hz=10)], [r],
+                    tick_rate=1000)
+    cli_main(["infer", path, "--channels", "2", "--samples", "20000"])   # 200 samples of each: Ch3 is constant
+    out = capsys.readouterr().out
+    assert ("no hypothesis matched: the other channel stored at its rate (Ch3) is constant in the ticks analysed; "
+            "raise --samples") in out
+    cli_main(["infer", path, "--channels", "2"])                         # the whole record: Ch3 varies, A is not it
+    out = capsys.readouterr().out
+    assert "no hypothesis matched (not a standard calculation" in out and "constant" not in out
 
 
 # -- the viewer's curves (Qt-free) ------------------------------------------------------------------

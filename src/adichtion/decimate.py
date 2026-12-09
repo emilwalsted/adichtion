@@ -1,5 +1,6 @@
 """Rate conversion: min/max decimation for drawing long signals at screen resolution, and
-the up-sampling LabChart's own export applies to channels stored below the tick rate."""
+the up-sampling LabChart's own export applies to the channels of a LabChart for Mac document stored below
+the tick rate (used for a ``.adicht`` channel below the tick rate too, where the rule is inferred)."""
 from __future__ import annotations
 
 from typing import Optional
@@ -35,15 +36,17 @@ def minmax_interleaved(x: np.ndarray, n_buckets: int) -> np.ndarray:
 def upsample_like_labchart(samples: np.ndarray, d: int, start: int, stop: int, first: int = 0,
                            total: Optional[int] = None) -> np.ndarray:
     """Values at every tick in ``[start, stop)`` of a channel that stores every ``d``-th
-    tick, as LabChart's own export writes them (``docs/MAC_FORMAT.md`` §4).
+    tick, as LabChart's own export writes them for a LabChart for Mac document
+    (``docs/MAC_FORMAT.md`` §4; for a ``.adicht`` channel the rule is inferred, ``docs/FORMAT.md`` §4.4).
 
     ``samples`` are the stored values from sample number ``first`` on (sample *k* is at
     tick ``k * d``); ``total`` is the channel's number of samples in the record (default:
     ``first + len(samples)``).  Between two samples the value is interpolated linearly;
-    whole-number samples (ADC counts) are rounded to whole counts, half away from zero,
-    others are left unrounded.  After the last sample its value is held, also past the
-    tick ``total * d`` (a ``.adicht`` channel sampled below the tick rate can end a few
-    samples short of the record, ``docs/FORMAT.md`` §4.4).  The samples must cover the
+    whole-number samples (ADC counts) are rounded to whole counts, half away from zero, and
+    floating-point samples (which a LabChart for Mac document does not store) are left
+    unrounded, adichtion's choice.  After the last sample its value is held, also past the
+    tick ``total * d`` (adichtion's choice: a ``.adicht`` channel sampled below the tick rate
+    can end a few samples short of the record, ``docs/FORMAT.md`` §4.4).  The samples must cover the
     sample at or before ``start`` and the one after ``stop - 1`` where there is one."""
     x = np.asarray(samples)
     total = first + len(x) if total is None else total

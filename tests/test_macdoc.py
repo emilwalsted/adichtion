@@ -208,6 +208,7 @@ def test_export_upsamples_mixed_rates_and_says_so(mac, tmp_path):
         assert n == 2000 + TICKS[1]
         note = upsampling_notice(f, sel, [0, 2, 3])
         assert note.startswith("Up-sampled to 4000 Hz so that all channels share one table: channels 3, 4 from 100 Hz")
+        assert note.endswith("rounded to whole ADC counts, as LabChart's own export does).")
         assert upsampled_channels(f, sel, [0, 2, 3]) == {2: 100.0, 3: 100.0}
         lines = (tmp_path / "mixed.csv").read_text().splitlines()
         assert lines[0].startswith("block,time_s,EMGdi1")
@@ -283,6 +284,13 @@ def test_command_line(mac, capsys, tmp_path):
     with pytest.raises(SystemExit) as e:
         cli_main(["export", mac["path"], "-o", str(out_csv), "--channels", "2"])
     assert "not stored" in str(e.value.code)
+    # a channel the document does not store: infer says so, with the definition the document keeps
+    cli_main(["infer", mac["path"], "--channels", "2"])
+    out = capsys.readouterr().out
+    assert "Ch2 'Pdi':" in out and "not stored in this file (calculated: Arithmetic: Ch4-Ch3)" in out
+    assert "no hypothesis matched" not in out
+    cli_main(["infer", mac["path"], "--channels", "3"])         # tested against Ch4 and Ch5: nothing matches
+    assert "no hypothesis matched" in capsys.readouterr().out
 
 
 def test_a_settings_file_is_not_a_document(tmp_path):
