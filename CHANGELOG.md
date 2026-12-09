@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `.adicht` record may leave channel slots inactive, or list fewer channels than the file declares (channels added
+  after the record). Those records no longer fail with "sub-blocks cannot be divided": such a slot stores no samples
+  in that record (`samples_per_tick` is 0, `Record.read` returns nothing) and the other channels read as before.
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
   LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command
   line, the export dialog and the status bar) now says right after "Up-sampled to N Hz" that the rule is not yet
