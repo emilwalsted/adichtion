@@ -23,6 +23,12 @@ from typing import Iterator, Optional
 MAGIC = "ADInstruments Compound File".encode("utf-16le")
 HEADER_SIZE = 512
 ENTRY_SIZE = 160
+# Legacy container (format v10, LabChart/Chart 5 era, docs/FORMAT.md §1.6): a shorter header,
+# 128-byte directory entries with int32 fields, tables without a count, and cluster 1 (the
+# first cluster after the header) holding the cluster map.
+LEGACY_MAX_VERSION = 19
+LEGACY_ENTRY_SIZE = 128
+LEGACY_NAME_BYTES = 64
 NAME_BYTES = 72
 
 TYPE_STORAGE = 1
@@ -57,6 +63,15 @@ class Entry:
         flags, typ = struct.unpack_from("<ii", raw, 0x88)
         return cls(name=name, first=first, size=size, last=last, flags=flags, type=typ)
 
+    @classmethod
+    def from_legacy_bytes(cls, raw: bytes) -> "Entry":
+        """A 128-byte entry of a legacy (v10) container: name (64 bytes, the bytes after its NUL
+        are left-over memory), then int32 first cluster at 0x44, type at 0x48, size at 0x4C and
+        last cluster at 0x50."""
+        name = raw[:LEGACY_NAME_BYTES].decode("utf-16le", "replace").split("\x00", 1)[0]
+        first, typ, size, last = struct.unpack_from("<iiii", raw, 0x44)
+        return cls(name=name, first=first, size=size, last=last, flags=0, type=typ)
+
 
 class AdichtContainer:
     """Read-only access to the streams of an ``.adicht`` file.
@@ -80,7 +95,12 @@ class AdichtContainer:
         if len(d) < HEADER_SIZE or d[: len(MAGIC)] != MAGIC:
             self.close()
             raise AdichtFormatError(f"{self.path!r} is not an ADInstruments Compound File")
-        (self.version, self.header_size, self.chunk_size, _, _, _, log2cl) = struct.unpack_from("<7i", d, 0x80)
+        (self.version, self.header_size, self.chunk_size) = struct.unpack_from("<3i", d, 0x80)
+        self.legacy = self.version <= LEGACY_MAX_VERSION
+        if self.legacy:
+            log2cl, self.capacity = struct.unpack_from("<ii", d, 0x100)
+        else:
+            log2cl = struct.unpack_from("<i", d, 0x98)[0]
         if not (8 <= log2cl <= 20):
             self.close()
             raise AdichtFormatError(f"implausible cluster size 2**{log2cl}")
@@ -88,10 +108,22 @@ class AdichtContainer:
             self.close()
             raise AdichtFormatError(f"implausible header size {self.header_size}")
         self.cluster_size = 1 << log2cl
-        self.capacity, self.neg_capacity, self.map_first = struct.unpack_from("<qqq", d, 0x9C)
-        self.root = Entry.from_bytes(d[0xB8 : 0xB8 + ENTRY_SIZE])
-        self.n_clusters = (len(d) - self.header_size) // self.cluster_size
         self.entries_per_page = self.cluster_size // 8
+        if self.legacy:
+            # the first cluster after the header is cluster 1 and holds the cluster map
+            self.first_cluster = 1
+            self.map_first = 1
+            self.neg_capacity = -self.capacity
+            if self.capacity > self.entries_per_page:
+                self.close()
+                raise AdichtFormatError(f"legacy (v{self.version}) container with a cluster map of more than one "
+                                        f"page ({self.capacity} clusters): not supported yet")
+            self.root = Entry.from_legacy_bytes(d[0x108 : 0x108 + LEGACY_ENTRY_SIZE])
+        else:
+            self.first_cluster = 2
+            self.capacity, self.neg_capacity, self.map_first = struct.unpack_from("<qqq", d, 0x9C)
+            self.root = Entry.from_bytes(d[0xB8 : 0xB8 + ENTRY_SIZE])
+        self.n_clusters = (len(d) - self.header_size) // self.cluster_size
         self._tree: Optional[Entry] = None
 
     # -- lifecycle -----------------------------------------------------------
@@ -123,13 +155,13 @@ class AdichtContainer:
 
     # -- clusters ------------------------------------------------------------
     def offset(self, cluster: int) -> int:
-        """File offset of a cluster: the first data cluster after the header is
-        cluster 2 (clusters 0 and 1 are virtual)."""
-        return self.header_size + (cluster - 2) * self.cluster_size
+        """File offset of a cluster: the first cluster after the header is
+        cluster 2 (clusters 0 and 1 are virtual); in a legacy (v10) container it is cluster 1."""
+        return self.header_size + (cluster - self.first_cluster) * self.cluster_size
 
     def cluster(self, cluster: int) -> bytes:
         o = self.offset(cluster)
-        if cluster < 2 or o >= len(self.data):
+        if cluster < self.first_cluster or o >= len(self.data):
             raise AdichtFormatError(f"cluster {cluster} lies outside the file")
         return bytes(self.data[o : o + self.cluster_size])
 
@@ -204,6 +236,21 @@ class AdichtContainer:
 
     # -- directory -----------------------------------------------------------
     @staticmethod
+    def parse_legacy_table(blob: bytes) -> Optional[list[Entry]]:
+        """Parse a legacy (v10) directory table: 128-byte entries, no count (the table's size
+        gives it); all-zero slots are skipped."""
+        entries = []
+        for o in range(0, len(blob) - LEGACY_ENTRY_SIZE + 1, LEGACY_ENTRY_SIZE):
+            raw = blob[o : o + LEGACY_ENTRY_SIZE]
+            if not any(raw[:2]):
+                continue
+            e = Entry.from_legacy_bytes(raw)
+            if not e.name or any(ord(ch) < 32 for ch in e.name) or e.type not in (0, TYPE_STORAGE, TYPE_STREAM):
+                return None
+            entries.append(e)
+        return entries or None
+
+    @staticmethod
     def parse_table(blob: bytes) -> Optional[list[Entry]]:
         """Parse a directory table: int32 count, int32 -count, then 160-byte entries."""
         if len(blob) < 8:
@@ -226,7 +273,8 @@ class AdichtContainer:
             blob = self.cluster(e.first)  # tables have always fitted in one cluster
         except AdichtFormatError:
             return None                   # an entry pointing outside the file is not a table (as before)
-        return self.parse_table(blob[: e.size] if e.size else blob)
+        blob = blob[: e.size] if e.size else blob
+        return self.parse_legacy_table(blob) if self.legacy else self.parse_table(blob)
 
     def tree(self) -> Entry:
         """Return the root storage with ``children`` filled in recursively."""
@@ -241,7 +289,8 @@ class AdichtContainer:
     def _descend(self, entries: list[Entry], prefix: str) -> None:
         for e in entries:
             e.path = f"{prefix}{e.name}"
-            looks_like_table = e.first > 0 and e.size >= 8 + ENTRY_SIZE and (e.size - 8) % ENTRY_SIZE == 0
+            looks_like_table = (not self.legacy and e.first > 0 and e.size >= 8 + ENTRY_SIZE
+                                and (e.size - 8) % ENTRY_SIZE == 0)
             if looks_like_table or e.type == TYPE_STORAGE:
                 sub = self._load_table(e)
                 if sub:

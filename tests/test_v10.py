@@ -1,0 +1,136 @@
+"""Legacy (format v10) containers: a synthetic file built to the layout of docs/FORMAT.md §1.6 and
+§3.8, read back through the container, the Map parser and the sample decoder."""
+import struct
+
+import numpy as np
+import pytest
+
+from adichtion import AdichtContainer, AdichtFile
+from adichtion.container import MAGIC
+from adichtion.synth import SynthChannel, SynthRecord, build_blocks_stream
+
+CLUSTER = 1 << 12
+LSB = 10.0 * 1.024 / 32768
+START = 1_224_257_145.106
+
+
+def _s(text: str) -> bytes:
+    raw = text.encode("latin-1") + b"\x00"
+    return struct.pack("<i", len(raw)) + raw
+
+
+def _units(oid: int, units: str, slope: float, offset: float, enabled: bool) -> bytes:
+    return (struct.pack("<Iiid", 0x80000000 | oid, 3, 2, LSB) + bytes(8) + bytes.fromhex("feff4600feffc603")
+            + bytes.fromhex("00000001000000ffff") + _s("V")
+            + struct.pack("<ddiii", slope, offset, 3 if enabled else 2, 1, -65536 if enabled else 0)
+            + _s(units) + _s("0.1V") + _s("0.2V") + _s("1 " + units) + _s("2 " + units) + b"\x00")
+
+
+def _map_v10(n_ch: int, block_ticks: list[int], index, comments: dict) -> bytes:
+    out = bytearray(bytes.fromhex("aaaa0855") + struct.pack("<i", 2) + bytes(8))
+    name = b"ADInstruments Chart Data\x00"
+    out += struct.pack("<H", len(name)) + name + struct.pack("<3h", 3, 3, n_ch) + b"\x00"
+    out += struct.pack("<ii", len(block_ticks), -len(block_ticks))
+    for b, ticks in enumerate(block_ticks):
+        out += struct.pack("<iddddiqihBi", 1, 0.001, START, -7200.0, -2.0 if b == 0 else 0.0, 0, ticks, b, n_ch, 1,
+                           index[(0, b, 0)][0])
+        for c in range(n_ch):
+            out += struct.pack("<iIddii", 11 + c, 0x80020001, 1.0, 0.0, ticks, ticks) + bytes(14)
+            if b == 0:
+                out += _units(c + 1, "g" if c == 0 else "", 2.0 if c == 0 else 1.0, 0.5 if c == 0 else 0.0, c == 0)
+            else:
+                out += struct.pack("<I", c + 1)
+            if c + 1 < n_ch:
+                out += b"\x01" + struct.pack("<i", index[(0, b, c + 1)][0])
+        items = comments.get(b, [])
+        out += struct.pack("<h", len(items))
+        for cid, tick, text in items:
+            out += struct.pack("<hhH", cid, -1, tick) + _s(text)
+    out += struct.pack("<ii", 16, -16) + b"".join(_s(f"Channel {i + 1}") for i in range(16))
+    return bytes(out + bytes(16))
+
+
+def _entry(name: str, first: int, typ: int, size: int, last: int) -> bytes:
+    e = bytearray(128)
+    raw = name.encode("utf-16le")
+    e[: len(raw)] = raw
+    e[len(raw) + 2 : len(raw) + 10] = b"leftover"          # LabChart leaves old memory after the NUL
+    struct.pack_into("<iiii", e, 0x44, first, typ, size, last)
+    return bytes(e)
+
+
+def _write_v10(path, streams: dict) -> None:
+    clusters: dict[int, bytes] = {}
+    links: dict[int, tuple[int, int]] = {}
+    nxt = 3                                                # 1 = cluster map, 2 = root table
+    entries = []
+    for name, data in streams.items():
+        n = max(1, -(-len(data) // CLUSTER))
+        chain = list(range(nxt, nxt + n))
+        if name == "Map" and n > 1:                        # a fragmented stream, as in LabChart's files
+            chain = [nxt] + list(range(nxt + 2, nxt + 1 + n))
+        for i, c in enumerate(chain):
+            clusters[c] = data[i * CLUSTER : (i + 1) * CLUSTER]
+            links[c] = (chain[i + 1] if i + 1 < len(chain) else 0, chain[i - 1] if i else 0)
+        entries.append(_entry(name, chain[0], 2, len(data), chain[-1]))
+        nxt = chain[-1] + 1
+    clusters[2] = b"".join(entries).ljust(CLUSTER, b"\x00")
+    last = max(clusters)
+    cmap = bytearray(CLUSTER)
+    struct.pack_into("<ii", cmap, 0, last + 1, -(2 ** 31))
+    for c, (n, p) in links.items():
+        struct.pack_into("<ii", cmap, c * 8, n, p)
+    clusters[1] = bytes(cmap)
+    hdr = bytearray(512)
+    hdr[: len(MAGIC)] = MAGIC
+    struct.pack_into("<iii", hdr, 0x80, 10, 512, 65536)
+    struct.pack_into("<ii", hdr, 0x100, 12, CLUSTER // 8)
+    hdr[0x108 : 0x108 + 128] = _entry("ADIRootStorage", 2, 1, len(streams) * 128, 2)
+    body = b"".join(clusters.get(c, b"").ljust(CLUSTER, b"\x00") for c in range(1, last + 1))
+    with open(path, "wb") as fh:
+        fh.write(bytes(hdr) + body)
+
+
+@pytest.fixture(scope="module")
+def v10(tmp_path_factory):
+    rng = np.random.default_rng(7)
+    ticks = 40_000
+    data = {c: np.clip(np.cumsum(rng.integers(-50, 51, ticks)), -32768, 32767).astype(np.int16) for c in range(3)}
+    chans = [SynthChannel(f"Ch{c + 1}", "int16", None, 10.0) for c in range(3)]
+    blocks, index = build_blocks_stream(chans, [SynthRecord(ticks=ticks, data=data)])
+    block_ticks = [16000, 16000, 8000]
+    comments = {1: [(1, 263, "Application BA2+ 0.2 mM")], 2: [(2, 7008, "rincage Krebs")]}
+    mp = _map_v10(3, block_ticks, index, comments)
+    path = tmp_path_factory.mktemp("v10") / "old.adicht"
+    _write_v10(path, {"Map": mp, "Blocks_0": blocks, "Version": b"\x00" * 74})
+    return {"path": str(path), "data": data}
+
+
+def test_v10_container(v10):
+    with AdichtContainer(v10["path"]) as c:
+        assert c.legacy and c.version == 10 and c.cluster_size == CLUSTER
+        assert sorted(e.path for e in c.walk()) == ["Blocks_0", "Map", "Version"]
+        assert c.read_stream(c.find_stream("Map"))[:4] == bytes.fromhex("aaaa0855")
+
+
+def test_v10_metadata(v10):
+    with AdichtFile(v10["path"]) as f:
+        assert f.parse_mode == "v10"
+        assert f.n_channels == 3
+        assert f.channel_titles == ["Channel 1", "Channel 2", "Channel 3"]
+        (rec,) = f.records
+        assert rec.info.ticks == 40_000 and rec.info.tick_rate_hz == 1000.0
+        assert rec.info.start_utc == START and rec.info.utc_offset_s == 7200.0
+        assert [(c.id, c.tick, c.text) for c in f.chart.comments] == [
+            (1, 16263, "Application BA2+ 0.2 mM"), (2, 39008, "rincage Krebs")]
+        u = f.units_for(0)
+        assert u.enabled and u.units == "g" and u.slope == 2.0 and u.lsb == LSB
+        assert not f.units_for(1).enabled
+
+
+def test_v10_samples(v10):
+    with AdichtFile(v10["path"]) as f:
+        rec = f.records[0]
+        for c in range(3):
+            assert np.array_equal(rec.read_raw(c), v10["data"][c])
+        assert np.allclose(rec.read(0, 0, 5), 2.0 * v10["data"][0][:5] * LSB + 0.5)
