@@ -7,7 +7,7 @@ import pytest
 
 from adichtion import AdichtContainer, AdichtFile
 from adichtion.container import MAGIC
-from adichtion.synth import SynthChannel, SynthRecord, build_blocks_stream
+from adichtion.synth import SynthChannel, SynthRecord, build_blocks_stream, tagged
 
 CLUSTER = 1 << 9          # small clusters: the cluster map needs several pages
 EPP = CLUSTER // 8
@@ -15,20 +15,32 @@ LSB = 10.0 * 1.024 / 32768
 START = 1_700_000_000.25
 
 
+V15 = False                # the flavour being written: v10 (Latin-1 strings) or v15 (tagged UTF-16)
+
+
 def _s(text: str) -> bytes:
+    if V15:
+        return tagged(text)
     raw = text.encode("latin-1") + b"\x00"
     return struct.pack("<i", len(raw)) + raw
 
 
 def _units(oid: int, units: str, slope: float, offset: float, enabled: bool) -> bytes:
-    return (struct.pack("<Iiid", 0x80000000 | oid, 3, 2, LSB) + bytes(8) + bytes.fromhex("feff4600feffc603")
-            + bytes.fromhex("00000001000000ffff") + _s("V")
-            + struct.pack("<ddiii", slope, offset, 3 if enabled else 2, 1, -65536 if enabled else 0)
+    ints = struct.pack("<iii", 3 if enabled else 2, 1, -65536 if enabled else 0) + (bytes(4) if V15 else b"")
+    return (struct.pack("<Iiid", 0x80000000 | oid, 4 if V15 else 3, 2, LSB) + bytes(8)
+            + bytes.fromhex("feff4600feffc603") + bytes.fromhex("00000001000000ffff") + _s("V")
+            + struct.pack("<dd", slope, offset) + ints
             + _s(units) + _s("0.1V") + _s("0.2V") + _s("1 " + units) + _s("2 " + units) + b"\x00")
 
 
+def _comment(cid: int, tick: int, text: str) -> bytes:
+    if V15:                                                # as in v29: int32 2, int32 0, int32 id, ...
+        return struct.pack("<iiihH", 2, 0, cid, -1, tick) + _s(text)
+    return struct.pack("<hhH", cid, -1, tick) + _s(text)
+
+
 def _map_v10(n_ch: int, records: list[list[int]], index, comments: dict) -> bytes:
-    out = bytearray(bytes.fromhex("aaaa0855") + struct.pack("<i", 2) + bytes(8))
+    out = bytearray(bytes.fromhex("aaaa0d55" if V15 else "aaaa0855") + struct.pack("<i", 2) + bytes(8))
     name = b"ADInstruments Chart Data\x00"
     out += struct.pack("<H", len(name)) + name + struct.pack("<3h", 3, 3, n_ch) + b"\x00"
     n_blocks = sum(len(r) for r in records)
@@ -48,7 +60,7 @@ def _map_v10(n_ch: int, records: list[list[int]], index, comments: dict) -> byte
             items = comments.get((ri, b), [])
             out += struct.pack("<h", len(items))
             for cid, tick, text in items:
-                out += struct.pack("<hhH", cid, -1, tick) + _s(text)
+                out += _comment(cid, tick, text)
     out += struct.pack("<ii", 16, -16) + b"".join(_s(f"Channel {i + 1}") for i in range(16))
     return bytes(out + bytes(16))
 
@@ -98,7 +110,7 @@ def _write_v10(path, streams: dict) -> None:
         clusters[c] = bytes(cmap[k * CLUSTER : (k + 1) * CLUSTER])
     hdr = bytearray(512)
     hdr[: len(MAGIC)] = MAGIC
-    struct.pack_into("<iii", hdr, 0x80, 10, 512, 65536)
+    struct.pack_into("<iii", hdr, 0x80, 15 if V15 else 10, 512, 65536)
     struct.pack_into("<ii", hdr, 0x100, 9, EPP * len(pages))
     hdr[0x108 : 0x108 + 128] = _entry("ADIRootStorage", 2, 1, len(streams) * 128, 2)
     body = b"".join(clusters.get(c, b"").ljust(CLUSTER, b"\x00") for c in range(1, last + 1))
@@ -106,8 +118,10 @@ def _write_v10(path, streams: dict) -> None:
         fh.write(bytes(hdr) + body)
 
 
-@pytest.fixture(scope="module")
-def v10(tmp_path_factory):
+@pytest.fixture(scope="module", params=["v10", "v15"])
+def v10(request, tmp_path_factory):
+    global V15
+    V15 = request.param == "v15"
     rng = np.random.default_rng(7)
     lengths = (40_000, 1_500)
     data = [{c: np.clip(np.cumsum(rng.integers(-50, 51, t)), -32768, 32767).astype(np.int16) for c in range(3)}
@@ -117,21 +131,21 @@ def v10(tmp_path_factory):
     comments = {(0, 1): [(1, 263, "first comment")], (0, 2): [(2, 7008, "second comment"), (3, 7100, "")],
                 (1, 0): [(4, 10, "third")]}
     mp = _map_v10(3, [[16000, 16000, 8000], [1500]], index, comments)
-    path = tmp_path_factory.mktemp("v10") / "old.adicht"
+    path = tmp_path_factory.mktemp(request.param) / "old.adicht"
     _write_v10(path, {"Map": mp, "Blocks_0": blocks, "Version": b"\x00" * 74})
     return {"path": str(path), "data": data}
 
 
 def test_v10_container(v10):
     with AdichtContainer(v10["path"]) as c:
-        assert c.legacy and c.version == 10 and c.cluster_size == CLUSTER and c.capacity > EPP
+        assert c.legacy and c.version in (10, 15) and c.cluster_size == CLUSTER and c.capacity > EPP
         assert sorted(e.path for e in c.walk()) == ["Blocks_0", "Map", "Version"]
-        assert c.read_stream(c.find_stream("Map"))[:4] == bytes.fromhex("aaaa0855")
+        assert c.read_stream(c.find_stream("Map"))[:4] in (bytes.fromhex("aaaa0855"), bytes.fromhex("aaaa0d55"))
 
 
 def test_v10_metadata(v10):
     with AdichtFile(v10["path"]) as f:
-        assert f.parse_mode == "v10"
+        assert f.parse_mode == "legacy"
         assert f.n_channels == 3
         assert f.channel_titles == ["Channel 1", "Channel 2", "Channel 3"]
         rec, rec2 = f.records
@@ -163,10 +177,10 @@ def test_header_summary_of_an_unreadable_file(v10, tmp_path, capsys):
     bad.write_bytes(bytes(raw))
     lines = header_summary(bad)
     assert 'signature: "ADInstruments Compound File"' in lines
-    assert "container format: v10 (legacy layout, §1.6)" in lines
+    assert any(l.startswith("container format: v1") and l.endswith("(legacy layout, §1.6)") for l in lines)
     assert any(l.startswith("container: cannot be read (implausible cluster size 2**0)") for l in lines)
     with pytest.raises(SystemExit):
         main(["info", str(bad)])
-    assert "container format: v10" in capsys.readouterr().err
+    assert "container format: v1" in capsys.readouterr().err
     good = header_summary(v10["path"])
-    assert any(l.startswith("Map stream: magic aa aa 08 55") for l in good)
+    assert any(l.startswith("Map stream: magic aa aa 0") for l in good)
