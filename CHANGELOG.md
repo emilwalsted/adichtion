@@ -7,7 +7,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **Legacy `.adicht` files (container format v10)**, as written by older LabChart releases (a 2008 recording,
+- **Legacy `.adicht` files (container format v10)**, as written by older LabChart releases (one recording,
   `Chart Data 3.3.4`): the shorter header, the 128-byte directory entries, the cluster map in cluster 1 and the
   block-by-block `Map` stream (records, channels, units conversions, comments, titles) are read; the samples were
   already in the known `Blocks_0` layout. Verified against the same file re-saved by LabChart 8: identical

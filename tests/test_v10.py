@@ -11,7 +11,7 @@ from adichtion.synth import SynthChannel, SynthRecord, build_blocks_stream
 
 CLUSTER = 1 << 12
 LSB = 10.0 * 1.024 / 32768
-START = 1_224_257_145.106
+START = 1_700_000_000.25
 
 
 def _s(text: str) -> bytes:
@@ -99,7 +99,7 @@ def v10(tmp_path_factory):
     chans = [SynthChannel(f"Ch{c + 1}", "int16", None, 10.0) for c in range(3)]
     blocks, index = build_blocks_stream(chans, [SynthRecord(ticks=ticks, data=data)])
     block_ticks = [16000, 16000, 8000]
-    comments = {1: [(1, 263, "Application BA2+ 0.2 mM")], 2: [(2, 7008, "rincage Krebs")]}
+    comments = {1: [(1, 263, "first comment")], 2: [(2, 7008, "second comment")]}
     mp = _map_v10(3, block_ticks, index, comments)
     path = tmp_path_factory.mktemp("v10") / "old.adicht"
     _write_v10(path, {"Map": mp, "Blocks_0": blocks, "Version": b"\x00" * 74})
@@ -122,7 +122,7 @@ def test_v10_metadata(v10):
         assert rec.info.ticks == 40_000 and rec.info.tick_rate_hz == 1000.0
         assert rec.info.start_utc == START and rec.info.utc_offset_s == 7200.0
         assert [(c.id, c.tick, c.text) for c in f.chart.comments] == [
-            (1, 16263, "Application BA2+ 0.2 mM"), (2, 39008, "rincage Krebs")]
+            (1, 16263, "first comment"), (2, 39008, "second comment")]
         u = f.units_for(0)
         assert u.enabled and u.units == "g" and u.slope == 2.0 and u.lsb == LSB
         assert not f.units_for(1).enabled

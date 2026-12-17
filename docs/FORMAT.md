@@ -100,7 +100,7 @@ stream.
 
 ### 1.6 Legacy container (format v10)
 
-Verified on one recording from 2008 (`Chart Data 3.3.4`, saved by an older LabChart
+Verified on one recording (`Chart Data 3.3.4`, saved by an older LabChart
 release), against the same file re-saved by LabChart 8 as v29: the `Blocks_0` streams
 are byte-identical and the exports of both files are identical.
 
