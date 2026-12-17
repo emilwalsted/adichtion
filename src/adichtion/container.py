@@ -332,3 +332,55 @@ class AdichtContainer:
             if not e.is_storage and e.name.lower() == name:
                 return e
         return None
+
+
+def header_summary(path: str | os.PathLike) -> list[str]:
+    """What the first bytes of a file say, read without any validation, for a file that cannot be
+    opened: the signature, the container format version and the fields of both known header layouts
+    (docs/FORMAT.md §1.1 and §1.6), and the Map stream's own header when the container opens.
+    Never raises :class:`AdichtionError`; an unreadable file gives the lines it could make."""
+    out: list[str] = []
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(HEADER_SIZE)
+            size = os.fstat(fh.fileno()).st_size
+    except OSError as exc:
+        return [f"cannot read the file: {exc}"]
+    out.append(f"file size: {size:,} bytes")
+    if head[: len(MAGIC)] != MAGIC:
+        out.append(f"signature: not \"ADInstruments Compound File\" (first bytes {head[:16].hex(' ')})")
+        return out
+    out.append('signature: "ADInstruments Compound File"')
+    if len(head) < 0x110:
+        out.append("header: cut short")
+        return out
+    version, header_size, chunk = struct.unpack_from("<3i", head, 0x80)
+    legacy = version <= LEGACY_MAX_VERSION
+    out.append(f"container format: v{version} ({'legacy layout, §1.6' if legacy else 'current layout, §1.1'})")
+    out.append(f"header size: {header_size}, allocation chunk: {chunk}")
+    layouts = [("legacy layout", 0x100, 0x108, LEGACY_NAME_BYTES), ("current layout", 0x98, 0xB8, NAME_BYTES)]
+    if not legacy:
+        layouts.reverse()
+    for i, (label, at_cl, at_root, nb) in enumerate(layouts):
+        log2cl, = struct.unpack_from("<i", head, at_cl)
+        plausible = 8 <= log2cl <= 20
+        if i and not plausible:
+            continue                                     # the other layout only when it makes sense too
+        cl = f"2**{log2cl} = {1 << log2cl} B" if plausible else f"2**{log2cl} (implausible)"
+        name = head[at_root : at_root + nb].decode("utf-16le", "replace").split("\x00", 1)[0]
+        out.append(f"{label}: cluster size {cl}, root entry {name!r}")
+    try:
+        with AdichtContainer(path) as c:
+            e = c.find_stream("Map")
+            mp = c.read_stream(e) if e is not None else b""
+    except AdichtionError as exc:
+        out.append(f"container: cannot be read ({exc})")
+        return out
+    if len(mp) >= 0x18:
+        n, = struct.unpack_from("<H", mp, 0x10)
+        name = mp[0x12 : 0x12 + n].rstrip(b"\x00").decode("latin-1", "replace")
+        ver = struct.unpack_from("<3h", mp, 0x12 + n) if 0x18 + n <= len(mp) else ()
+        out.append(f"Map stream: magic {mp[:4].hex(' ')}, {name!r} " + ".".join(map(str, ver)))
+    else:
+        out.append("Map stream: missing or empty")
+    return out

@@ -151,3 +151,22 @@ def test_v10_samples(v10):
             for c in range(3):
                 assert np.array_equal(rec.read_raw(c), v10["data"][ri][c])
         assert np.allclose(f.records[0].read(0, 0, 5), 2.0 * v10["data"][0][0][:5] * LSB + 0.5)
+
+
+def test_header_summary_of_an_unreadable_file(v10, tmp_path, capsys):
+    """A file adichtion cannot open still gets its header shown: format version and both layouts."""
+    from adichtion.cli import main
+    from adichtion.container import header_summary
+    raw = bytearray(open(v10["path"], "rb").read())
+    struct.pack_into("<i", raw, 0x100, 0)                  # an implausible cluster size
+    bad = tmp_path / "bad.adicht"
+    bad.write_bytes(bytes(raw))
+    lines = header_summary(bad)
+    assert 'signature: "ADInstruments Compound File"' in lines
+    assert "container format: v10 (legacy layout, §1.6)" in lines
+    assert any(l.startswith("container: cannot be read (implausible cluster size 2**0)") for l in lines)
+    with pytest.raises(SystemExit):
+        main(["info", str(bad)])
+    assert "container format: v10" in capsys.readouterr().err
+    good = header_summary(v10["path"])
+    assert any(l.startswith("Map stream: magic aa aa 08 55") for l in good)

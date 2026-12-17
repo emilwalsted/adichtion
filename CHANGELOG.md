@@ -13,6 +13,9 @@ versions follow [Semantic Versioning](https://semver.org/).
   several pages and several records; the samples were
   already in the known `Blocks_0` layout. Verified against the same file re-saved by LabChart 8: identical
   exports. They used to fail with "implausible cluster size 2**0". docs/FORMAT.md §1.6 and §3.8.
+- When a file cannot be read, the command line now shows what its header says before the error: the signature,
+  the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
+  the magic and version of the Map stream when the container opens (`container.header_summary`).
 
 ### Fixed
 
