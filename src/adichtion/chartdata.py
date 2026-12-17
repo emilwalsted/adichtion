@@ -561,7 +561,7 @@ def parse_scan(mp: bytes) -> ChartData:
 # per channel (data type tag, sample counts, min/max, units object or a reference to it), then its
 # comments.  Strings are int32 length (NUL included) + Latin-1 bytes, with no tag.  See
 # docs/FORMAT.md §3.8.
-_V10_HEADER = struct.Struct("<iddddiqihBi")   # 1, period, start, tz, ?, 0, ticks, block, n_channels, 1, offset
+_V10_HEADER = struct.Struct("<iddddiiiihBi")  # 1, period, start, tz, ?, 0, ticks, record, block, n_channels, 1, offset
 
 
 def _v10_string(mp: bytes, o: int, max_len: int = 4096) -> Optional[tuple[str, int]]:
@@ -583,36 +583,40 @@ def _v10_block_headers(mp: bytes, n_channels: int) -> list[tuple[int, tuple]]:
         if o + _V10_HEADER.size > len(mp):
             break
         h = _V10_HEADER.unpack_from(mp, o)
-        _one, period, start, tz, _x, zero, ticks, _blk, nch, one, offset = h
-        if (zero == 0 and one == 1 and nch == n_channels and 0 < period <= 1.0 and 5.0e8 < start < 4.0e9
+        _one, period, start, tz, _x, zero, ticks, rec, _blk, nch, one, offset = h
+        if (zero == 0 and one == 1 and nch == n_channels and 0 <= rec < 1_000_000 and 0 < period <= 1.0 and 5.0e8 < start < 4.0e9
                 and abs(tz) <= 15 * 3600 and tz == int(tz) and 0 < ticks <= BLOCK_TICKS and offset >= 4):
             out.append((o, h))
     return out
 
 
-def _v10_comments(mp: bytes, end: int, lo: int) -> Optional[tuple[int, list[tuple[int, int, str]]]]:
+def _v10_comments(mp: bytes, end: int, lo: int) -> Optional[tuple[int, list[tuple[int, int, int, str]]]]:
     """The comments of a block end right before the next block header (or the titles) at ``end``:
-    ``int16 n`` then n times ``(int16 id, int16 channel, uint16 tick in block, string)``.  Returns
-    (start, [(id, channel, tick, text)]) for the comment list that ends exactly at ``end``."""
+    ``int16 n`` then n times ``(int16 id, int16 channel, uint16 tick in block, string)``.  The list
+    is found backwards from ``end``: the last string ends there, each item's 6-byte head precedes
+    its string, and the count precedes the first item.  Returns (start, [(id, channel, tick, text)]),
+    or ``None`` when neither a comment list nor an empty one (``int16 0``) ends at ``end``."""
+    items: list[tuple[int, int, int, str]] = []
+    q_end = end
+    while len(items) < 1000:
+        found = None
+        for q in range(q_end - 5, max(lo, q_end - 4 - 4096) - 1, -1):
+            n, = struct.unpack_from("<i", mp, q)
+            if n == q_end - q - 4:
+                r = _v10_string(mp, q)
+                if r is not None and r[1] == q_end and q - 6 >= lo:
+                    cid, ch, tick = struct.unpack_from("<hhH", mp, q - 6)
+                    if cid >= 1 and -1 <= ch < 1024 and tick < BLOCK_TICKS:
+                        found = (q - 6, (cid, ch, tick, r[0]))
+                break                                 # only one string can end at q_end
+        if found is None:
+            break
+        items.insert(0, found[1])
+        q_end = found[0]
+        if q_end - 2 >= lo and struct.unpack_from("<h", mp, q_end - 2)[0] == len(items):
+            return q_end - 2, items
     if mp[end - 2 : end] == b"\x00\x00":
         return end - 2, []
-    for p in range(end - 10, max(lo, end - 8192) - 1, -1):
-        n, = struct.unpack_from("<h", mp, p)
-        if not (1 <= n <= 1000):
-            continue
-        q = p + 2
-        items = []
-        for _ in range(n):
-            if q + 8 > end:
-                break
-            cid, ch, tick = struct.unpack_from("<hhH", mp, q)
-            r = _v10_string(mp, q + 6)
-            if r is None or r[1] > end:
-                break
-            items.append((cid, ch, tick, r[0]))
-            q = r[1]
-        if len(items) == n and q == end:
-            return p, items
     return None
 
 
@@ -684,10 +688,12 @@ def parse_v10(mp: bytes) -> ChartData:
     units = _v10_units(mp, headers[0][0], headers[1][0] if len(headers) > 1 else titles_at)
     records: list[RecordInfo] = []
     tick0 = 0
+    current = -1
     for i, (o, h) in enumerate(headers):
-        _one, period, start, tz, _x, _z, ticks, _blk, _n, _o1, _off = h
+        _one, period, start, tz, _x, _z, ticks, rec, _blk, _n, _o1, _off = h
         rate = round(1.0 / period, 6)
-        if not records or records[-1].tick_rate_hz != rate or records[-1].start_utc != start:
+        if not records or rec != current:            # the header numbers the records from 0
+            current = rec
             records.append(RecordInfo(index=len(records), tick_rate_hz=rate, start_utc=start, utc_offset_s=-tz,
                                       ticks=0, stream_offset=o, first_block_index=i, version=10))
             tick0 = 0

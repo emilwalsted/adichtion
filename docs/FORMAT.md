@@ -100,8 +100,8 @@ stream.
 
 ### 1.6 Legacy container (format v10)
 
-Verified on one recording (`Chart Data 3.3.4`, saved by an older LabChart
-release), against the same file re-saved by LabChart 8 as v29: the `Blocks_0` streams
+Verified on two recordings (`Chart Data 3.3.4`, one record and two records, saved by an older LabChart
+release), each against the same file re-saved by LabChart 8 as v29: the `Blocks_0` streams
 are byte-identical and the exports of both files are identical.
 
 * Header: `0x80` version 10, `0x84` header size 512, `0x88` chunk 65536,
@@ -109,9 +109,10 @@ are byte-identical and the exports of both files are identical.
   size), `0x104` int32 capacity of the cluster map (one map page); `0x108` the
   root entry (128 bytes, below). There is no pointer to the map.
 * Clusters: the first cluster after the header is **cluster 1**
-  (`offset = 512 + (c − 1) × cluster_size`) and holds the cluster map, with the
-  same `(next, prev)` entries as §1.3. Files whose map needs more than one page
-  have not been seen; the reader refuses them.
+  (`offset = 512 + (c − 1) × cluster_size`) and holds the first page of the
+  cluster map, with the same `(next, prev)` entries as §1.3. Page k > 0 sits in
+  cluster `k × cluster_size / 8`, the first cluster it describes (verified on a
+  file with two pages: 4096 clusters of 16 KiB).
 * Directory entries are **128 bytes**: name (UTF-16LE, 64 bytes; the bytes after
   its NUL are left-over memory), `0x44` int32 first cluster, `0x48` int32 type,
   `0x4C` int32 size, `0x50` int32 last cluster. Tables have no count: the
@@ -306,8 +307,8 @@ are `int32 length` (NUL included) + Latin-1 bytes, without the tag of §2. The
 stream is laid out **block by block**:
 
 * block header: `int32 1, float64 tick period, float64 record start (Unix UTC),
-  float64 (UTC − local), float64 (−2 on the first block, else 0), int32 0,
-  int64 ticks in the block, int32 running block number, int16 channel count,
+  float64 (UTC − local), float64 (−2 on the first block of a record, else 0), int32 0,
+  int32 ticks in the block, int32 record number (from 0), int32 block number within the record, int16 channel count,
   uint8 1, int32 offset of the block's first sub-block in Blocks_0`;
 * per channel: an object id, the data-type tag (`0x80020001` int16), float64 1,
   float64 0, `int32 samples` twice, 14 bytes (min/max, not interpreted), then the
@@ -319,7 +320,7 @@ stream is laid out **block by block**:
 * comments: `int16 n`, then per comment `int16 id, int16 channel (−1 = all),
   uint16 tick in the block, string`.
 
-A record is a run of blocks with the same period and start time. The channel
+A record is the run of blocks that carry its number; the float64 before the `int32 0` is −2 on its first block. The channel
 titles close the stream: `int32 N, int32 −N` and N strings, then 16 bytes.
 
 ## 4. The `Blocks_0` stream: sample data

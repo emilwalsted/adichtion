@@ -110,14 +110,11 @@ class AdichtContainer:
         self.cluster_size = 1 << log2cl
         self.entries_per_page = self.cluster_size // 8
         if self.legacy:
-            # the first cluster after the header is cluster 1 and holds the cluster map
+            # the first cluster after the header is cluster 1 and holds the first page of the cluster
+            # map; page k > 0 is the first cluster it describes, k * entries per page (§1.6)
             self.first_cluster = 1
             self.map_first = 1
             self.neg_capacity = -self.capacity
-            if self.capacity > self.entries_per_page:
-                self.close()
-                raise AdichtFormatError(f"legacy (v{self.version}) container with a cluster map of more than one "
-                                        f"page ({self.capacity} clusters): not supported yet")
             self.root = Entry.from_legacy_bytes(d[0x108 : 0x108 + LEGACY_ENTRY_SIZE])
         else:
             self.first_cluster = 2
@@ -168,7 +165,7 @@ class AdichtContainer:
     def map_entry(self, cluster: int) -> tuple[int, int]:
         """(next, prev) links of a cluster from the cluster map; 0 = none."""
         page, idx = divmod(cluster, self.entries_per_page)
-        o = self.offset(self.map_first + page) + idx * 8
+        o = self.offset(self._map_page_cluster(page)) + idx * 8
         if cluster < 0 or o < self.header_size or o + 8 > len(self.data):
             raise AdichtFormatError(f"the cluster map entry of cluster {cluster} lies outside the file")
         return struct.unpack_from("<ii", self.data, o)
@@ -204,18 +201,34 @@ class AdichtContainer:
                 break
         return bytes(buf[: entry.size])
 
+    def _map_page_cluster(self, page: int) -> int:
+        """The cluster holding page ``page`` of the cluster map: the pages run contiguously from
+        ``map_first``; in a legacy (v10) container page 0 is cluster 1 and page k > 0 is cluster
+        k * entries_per_page, the first cluster that page describes."""
+        if self.legacy:
+            return 1 if page == 0 else page * self.entries_per_page
+        return self.map_first + page
+
     def _is_contiguous(self, first: int, last: int) -> bool:
         """True when the cluster map links every cluster from ``first`` to ``last`` to its successor
-        (``c`` -> ``c + 1``): one read of the (contiguous) map slice, not a walk cluster by cluster."""
+        (``c`` -> ``c + 1``): one read of the map slice per map page, not a walk cluster by cluster."""
         if last < first or first < 2 or sys.byteorder != "little":
             return False
-        base = self.offset(self.map_first)
-        raw = self.data[base + first * 8: base + last * 8]
-        if len(raw) != (last - first) * 8:
-            return False
-        links = array("i")
-        links.frombytes(bytes(raw))
-        return links[0::2] == array("i", range(first + 1, last + 1))
+        epp = self.entries_per_page
+        c = first
+        while c < last:
+            page, idx = divmod(c, epp)
+            stop = min(last, (page + 1) * epp)          # links of clusters c .. stop-1 lie in this page
+            base = self.offset(self._map_page_cluster(page))
+            raw = self.data[base + idx * 8: base + (stop - page * epp) * 8]
+            if base < self.header_size or len(raw) != (stop - c) * 8:
+                return False
+            links = array("i")
+            links.frombytes(bytes(raw))
+            if links[0::2] != array("i", range(c + 1, stop + 1)):
+                return False
+            c = stop
+        return True
 
     def stream_view(self, entry: Entry) -> Optional[memoryview]:
         """The content of a stream as a zero-copy ``memoryview`` of the mapping, or ``None`` when that
