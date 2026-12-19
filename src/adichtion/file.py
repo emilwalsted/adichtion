@@ -437,7 +437,8 @@ class AdichtFile:
 
     @property
     def parse_mode(self) -> str:
-        """``"sequential"`` when the Map stream followed the known grammar, ``"scan"`` otherwise."""
+        """``"sequential"`` when the Map stream followed the known grammar, ``"legacy"`` for a v10/v15 file
+        (docs/FORMAT.md §3.8), ``"scan"`` otherwise."""
         return self.chart.parse_mode
 
     @property

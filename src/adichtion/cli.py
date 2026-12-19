@@ -37,6 +37,15 @@ from . import videoclip
 def _open(path: str) -> AdichtFile:
     try:
         return AdichtFile(path)
+    except AdichtionError as exc:
+        # a file adichtion cannot read: still show what its header says (format version, ...)
+        from .container import header_summary
+        from .macdoc import is_mac_document
+        if not is_mac_document(path):
+            print(f"{path}: cannot be read; what its header says:", file=sys.stderr)
+            for line in header_summary(path):
+                print(f"  {line}", file=sys.stderr)
+        sys.exit(f"error: {exc}")
     except Exception as exc:  # noqa: BLE001 - report and exit
         sys.exit(f"error: {exc}")
 

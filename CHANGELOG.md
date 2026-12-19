@@ -5,6 +5,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Legacy `.adicht` files (container format v10)**, as written by older LabChart releases (two recordings,
+  `Chart Data 3.3.4`): the shorter header, the 128-byte directory entries, the cluster map in cluster 1 and the
+  block-by-block `Map` stream (records, channels, units conversions, comments, titles) are read, with cluster maps of
+  several pages and several records; the samples were
+  already in the known `Blocks_0` layout. Verified against the same file re-saved by LabChart 8: identical
+  exports. They used to fail with "implausible cluster size 2**0". docs/FORMAT.md §1.6 and §3.8.
+- **Legacy `.adicht` files (container format v15)**: the same container as v10, with a Map stream (magic
+  `aa aa 0d 55`) that uses tagged UTF-16 strings and v29-style comment entries. Verified on one recording against
+  its LabChart 8 copy: identical exports. `AdichtFile.parse_mode` is `"legacy"` for v10 and v15 files.
+- When a file cannot be read, the command line now shows what its header says before the error: the signature,
+  the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
+  the magic and version of the Map stream when the container opens (`container.header_summary`).
+
 ### Fixed
 
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as

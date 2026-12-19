@@ -23,6 +23,12 @@ from typing import Iterator, Optional
 MAGIC = "ADInstruments Compound File".encode("utf-16le")
 HEADER_SIZE = 512
 ENTRY_SIZE = 160
+# Legacy container (format v10, LabChart/Chart 5 era, docs/FORMAT.md §1.6): a shorter header,
+# 128-byte directory entries with int32 fields, tables without a count, and cluster 1 (the
+# first cluster after the header) holding the cluster map.
+LEGACY_MAX_VERSION = 19
+LEGACY_ENTRY_SIZE = 128
+LEGACY_NAME_BYTES = 64
 NAME_BYTES = 72
 
 TYPE_STORAGE = 1
@@ -57,6 +63,15 @@ class Entry:
         flags, typ = struct.unpack_from("<ii", raw, 0x88)
         return cls(name=name, first=first, size=size, last=last, flags=flags, type=typ)
 
+    @classmethod
+    def from_legacy_bytes(cls, raw: bytes) -> "Entry":
+        """A 128-byte entry of a legacy (v10) container: name (64 bytes, the bytes after its NUL
+        are left-over memory), then int32 first cluster at 0x44, type at 0x48, size at 0x4C and
+        last cluster at 0x50."""
+        name = raw[:LEGACY_NAME_BYTES].decode("utf-16le", "replace").split("\x00", 1)[0]
+        first, typ, size, last = struct.unpack_from("<iiii", raw, 0x44)
+        return cls(name=name, first=first, size=size, last=last, flags=0, type=typ)
+
 
 class AdichtContainer:
     """Read-only access to the streams of an ``.adicht`` file.
@@ -80,7 +95,12 @@ class AdichtContainer:
         if len(d) < HEADER_SIZE or d[: len(MAGIC)] != MAGIC:
             self.close()
             raise AdichtFormatError(f"{self.path!r} is not an ADInstruments Compound File")
-        (self.version, self.header_size, self.chunk_size, _, _, _, log2cl) = struct.unpack_from("<7i", d, 0x80)
+        (self.version, self.header_size, self.chunk_size) = struct.unpack_from("<3i", d, 0x80)
+        self.legacy = self.version <= LEGACY_MAX_VERSION
+        if self.legacy:
+            log2cl, self.capacity = struct.unpack_from("<ii", d, 0x100)
+        else:
+            log2cl = struct.unpack_from("<i", d, 0x98)[0]
         if not (8 <= log2cl <= 20):
             self.close()
             raise AdichtFormatError(f"implausible cluster size 2**{log2cl}")
@@ -88,10 +108,19 @@ class AdichtContainer:
             self.close()
             raise AdichtFormatError(f"implausible header size {self.header_size}")
         self.cluster_size = 1 << log2cl
-        self.capacity, self.neg_capacity, self.map_first = struct.unpack_from("<qqq", d, 0x9C)
-        self.root = Entry.from_bytes(d[0xB8 : 0xB8 + ENTRY_SIZE])
-        self.n_clusters = (len(d) - self.header_size) // self.cluster_size
         self.entries_per_page = self.cluster_size // 8
+        if self.legacy:
+            # the first cluster after the header is cluster 1 and holds the first page of the cluster
+            # map; page k > 0 is the first cluster it describes, k * entries per page (§1.6)
+            self.first_cluster = 1
+            self.map_first = 1
+            self.neg_capacity = -self.capacity
+            self.root = Entry.from_legacy_bytes(d[0x108 : 0x108 + LEGACY_ENTRY_SIZE])
+        else:
+            self.first_cluster = 2
+            self.capacity, self.neg_capacity, self.map_first = struct.unpack_from("<qqq", d, 0x9C)
+            self.root = Entry.from_bytes(d[0xB8 : 0xB8 + ENTRY_SIZE])
+        self.n_clusters = (len(d) - self.header_size) // self.cluster_size
         self._tree: Optional[Entry] = None
 
     # -- lifecycle -----------------------------------------------------------
@@ -123,20 +152,20 @@ class AdichtContainer:
 
     # -- clusters ------------------------------------------------------------
     def offset(self, cluster: int) -> int:
-        """File offset of a cluster: the first data cluster after the header is
-        cluster 2 (clusters 0 and 1 are virtual)."""
-        return self.header_size + (cluster - 2) * self.cluster_size
+        """File offset of a cluster: the first cluster after the header is
+        cluster 2 (clusters 0 and 1 are virtual); in a legacy (v10) container it is cluster 1."""
+        return self.header_size + (cluster - self.first_cluster) * self.cluster_size
 
     def cluster(self, cluster: int) -> bytes:
         o = self.offset(cluster)
-        if cluster < 2 or o >= len(self.data):
+        if cluster < self.first_cluster or o >= len(self.data):
             raise AdichtFormatError(f"cluster {cluster} lies outside the file")
         return bytes(self.data[o : o + self.cluster_size])
 
     def map_entry(self, cluster: int) -> tuple[int, int]:
         """(next, prev) links of a cluster from the cluster map; 0 = none."""
         page, idx = divmod(cluster, self.entries_per_page)
-        o = self.offset(self.map_first + page) + idx * 8
+        o = self.offset(self._map_page_cluster(page)) + idx * 8
         if cluster < 0 or o < self.header_size or o + 8 > len(self.data):
             raise AdichtFormatError(f"the cluster map entry of cluster {cluster} lies outside the file")
         return struct.unpack_from("<ii", self.data, o)
@@ -172,18 +201,34 @@ class AdichtContainer:
                 break
         return bytes(buf[: entry.size])
 
+    def _map_page_cluster(self, page: int) -> int:
+        """The cluster holding page ``page`` of the cluster map: the pages run contiguously from
+        ``map_first``; in a legacy (v10) container page 0 is cluster 1 and page k > 0 is cluster
+        k * entries_per_page, the first cluster that page describes."""
+        if self.legacy:
+            return 1 if page == 0 else page * self.entries_per_page
+        return self.map_first + page
+
     def _is_contiguous(self, first: int, last: int) -> bool:
         """True when the cluster map links every cluster from ``first`` to ``last`` to its successor
-        (``c`` -> ``c + 1``): one read of the (contiguous) map slice, not a walk cluster by cluster."""
+        (``c`` -> ``c + 1``): one read of the map slice per map page, not a walk cluster by cluster."""
         if last < first or first < 2 or sys.byteorder != "little":
             return False
-        base = self.offset(self.map_first)
-        raw = self.data[base + first * 8: base + last * 8]
-        if len(raw) != (last - first) * 8:
-            return False
-        links = array("i")
-        links.frombytes(bytes(raw))
-        return links[0::2] == array("i", range(first + 1, last + 1))
+        epp = self.entries_per_page
+        c = first
+        while c < last:
+            page, idx = divmod(c, epp)
+            stop = min(last, (page + 1) * epp)          # links of clusters c .. stop-1 lie in this page
+            base = self.offset(self._map_page_cluster(page))
+            raw = self.data[base + idx * 8: base + (stop - page * epp) * 8]
+            if base < self.header_size or len(raw) != (stop - c) * 8:
+                return False
+            links = array("i")
+            links.frombytes(bytes(raw))
+            if links[0::2] != array("i", range(c + 1, stop + 1)):
+                return False
+            c = stop
+        return True
 
     def stream_view(self, entry: Entry) -> Optional[memoryview]:
         """The content of a stream as a zero-copy ``memoryview`` of the mapping, or ``None`` when that
@@ -203,6 +248,21 @@ class AdichtContainer:
         return view
 
     # -- directory -----------------------------------------------------------
+    @staticmethod
+    def parse_legacy_table(blob: bytes) -> Optional[list[Entry]]:
+        """Parse a legacy (v10) directory table: 128-byte entries, no count (the table's size
+        gives it); all-zero slots are skipped."""
+        entries = []
+        for o in range(0, len(blob) - LEGACY_ENTRY_SIZE + 1, LEGACY_ENTRY_SIZE):
+            raw = blob[o : o + LEGACY_ENTRY_SIZE]
+            if not any(raw[:2]):
+                continue
+            e = Entry.from_legacy_bytes(raw)
+            if not e.name or any(ord(ch) < 32 for ch in e.name) or e.type not in (0, TYPE_STORAGE, TYPE_STREAM):
+                return None
+            entries.append(e)
+        return entries or None
+
     @staticmethod
     def parse_table(blob: bytes) -> Optional[list[Entry]]:
         """Parse a directory table: int32 count, int32 -count, then 160-byte entries."""
@@ -226,7 +286,8 @@ class AdichtContainer:
             blob = self.cluster(e.first)  # tables have always fitted in one cluster
         except AdichtFormatError:
             return None                   # an entry pointing outside the file is not a table (as before)
-        return self.parse_table(blob[: e.size] if e.size else blob)
+        blob = blob[: e.size] if e.size else blob
+        return self.parse_legacy_table(blob) if self.legacy else self.parse_table(blob)
 
     def tree(self) -> Entry:
         """Return the root storage with ``children`` filled in recursively."""
@@ -241,7 +302,8 @@ class AdichtContainer:
     def _descend(self, entries: list[Entry], prefix: str) -> None:
         for e in entries:
             e.path = f"{prefix}{e.name}"
-            looks_like_table = e.first > 0 and e.size >= 8 + ENTRY_SIZE and (e.size - 8) % ENTRY_SIZE == 0
+            looks_like_table = (not self.legacy and e.first > 0 and e.size >= 8 + ENTRY_SIZE
+                                and (e.size - 8) % ENTRY_SIZE == 0)
             if looks_like_table or e.type == TYPE_STORAGE:
                 sub = self._load_table(e)
                 if sub:
@@ -270,3 +332,55 @@ class AdichtContainer:
             if not e.is_storage and e.name.lower() == name:
                 return e
         return None
+
+
+def header_summary(path: str | os.PathLike) -> list[str]:
+    """What the first bytes of a file say, read without any validation, for a file that cannot be
+    opened: the signature, the container format version and the fields of both known header layouts
+    (docs/FORMAT.md §1.1 and §1.6), and the Map stream's own header when the container opens.
+    Never raises :class:`AdichtionError`; an unreadable file gives the lines it could make."""
+    out: list[str] = []
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(HEADER_SIZE)
+            size = os.fstat(fh.fileno()).st_size
+    except OSError as exc:
+        return [f"cannot read the file: {exc}"]
+    out.append(f"file size: {size:,} bytes")
+    if head[: len(MAGIC)] != MAGIC:
+        out.append(f"signature: not \"ADInstruments Compound File\" (first bytes {head[:16].hex(' ')})")
+        return out
+    out.append('signature: "ADInstruments Compound File"')
+    if len(head) < 0x110:
+        out.append("header: cut short")
+        return out
+    version, header_size, chunk = struct.unpack_from("<3i", head, 0x80)
+    legacy = version <= LEGACY_MAX_VERSION
+    out.append(f"container format: v{version} ({'legacy layout, §1.6' if legacy else 'current layout, §1.1'})")
+    out.append(f"header size: {header_size}, allocation chunk: {chunk}")
+    layouts = [("legacy layout", 0x100, 0x108, LEGACY_NAME_BYTES), ("current layout", 0x98, 0xB8, NAME_BYTES)]
+    if not legacy:
+        layouts.reverse()
+    for i, (label, at_cl, at_root, nb) in enumerate(layouts):
+        log2cl, = struct.unpack_from("<i", head, at_cl)
+        plausible = 8 <= log2cl <= 20
+        if i and not plausible:
+            continue                                     # the other layout only when it makes sense too
+        cl = f"2**{log2cl} = {1 << log2cl} B" if plausible else f"2**{log2cl} (implausible)"
+        name = head[at_root : at_root + nb].decode("utf-16le", "replace").split("\x00", 1)[0]
+        out.append(f"{label}: cluster size {cl}, root entry {name!r}")
+    try:
+        with AdichtContainer(path) as c:
+            e = c.find_stream("Map")
+            mp = c.read_stream(e) if e is not None else b""
+    except AdichtionError as exc:
+        out.append(f"container: cannot be read ({exc})")
+        return out
+    if len(mp) >= 0x18:
+        n, = struct.unpack_from("<H", mp, 0x10)
+        name = mp[0x12 : 0x12 + n].rstrip(b"\x00").decode("latin-1", "replace")
+        ver = struct.unpack_from("<3h", mp, 0x12 + n) if 0x18 + n <= len(mp) else ()
+        out.append(f"Map stream: magic {mp[:4].hex(' ')}, {name!r} " + ".".join(map(str, ver)))
+    else:
+        out.append("Map stream: missing or empty")
+    return out

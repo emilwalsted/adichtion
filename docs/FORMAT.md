@@ -98,6 +98,29 @@ storage is absent. They hold data, titles, units conversions, block indexes
 and comments, but no channel-setup XML, no device settings and no video
 stream.
 
+### 1.6 Legacy containers (formats v10 and v15)
+
+Verified on two v10 recordings (one record and two records) and one v15 recording, all
+`Chart Data 3.3.4` saved by older LabChart releases, each against the same file re-saved by LabChart 8 as v29: the `Blocks_0` streams
+are byte-identical and the exports of both files are identical.
+
+* The v15 container is laid out as v10; only its Map stream differs (§3.8).
+* Header: `0x80` version 10 (or 15), `0x84` header size 512, `0x88` chunk 65536,
+  `0x8C` 0x7FFFFFFF; nothing from `0x90` to `0xFF`; `0x100` int32 log2(cluster
+  size), `0x104` int32 capacity of the cluster map (one map page); `0x108` the
+  root entry (128 bytes, below). There is no pointer to the map.
+* Clusters: the first cluster after the header is **cluster 1**
+  (`offset = 512 + (c − 1) × cluster_size`) and holds the first page of the
+  cluster map, with the same `(next, prev)` entries as §1.3. Page k > 0 sits in
+  cluster `k × cluster_size / 8`, the first cluster it describes (verified on a
+  file with two pages: 4096 clusters of 16 KiB).
+* Directory entries are **128 bytes**: name (UTF-16LE, 64 bytes; the bytes after
+  its NUL are left-over memory), `0x44` int32 first cluster, `0x48` int32 type,
+  `0x4C` int32 size, `0x50` int32 last cluster. Tables have no count: the
+  storage's size gives the number of entries (`size / 128`).
+* Tree: `Settings/{PowerLab/{PLSettings, PLDescr}, MacroStorage, MenuSettings,
+  SettingsRegistrar}`, `Map`, `Blocks_0`, `Version`.
+
 ## 2. Serialisation conventions inside streams
 
 The streams are serialized object graphs in the style of MFC's `CArchive`:
@@ -276,6 +299,32 @@ had them, cut or not).
 
 Trailer: v26 — 16 zero bytes; v29 — `int64` (≈ total raw sample bytes),
 `int64` (size of `Blocks_0`), tagged empty string.
+
+### 3.8 The legacy `Map` streams (v10 and v15)
+
+Magic `aa aa 08 55` (v10) or `aa aa 0d 55` (v15), then the header of §3.1 (`"ADInstruments Chart Data"`, version
+3.3.N, N = recorded channels) and `int32 n, int32 −n` (blocks in the file). In v10 strings
+are `int32 length` (NUL included) + Latin-1 bytes, without the tag of §2; in v15 they are the
+tagged UTF-16 strings of §2. The
+stream is laid out **block by block**:
+
+* block header: `int32 1, float64 tick period, float64 record start (Unix UTC),
+  float64 (UTC − local), float64 (−2 on the first block of a record, else 0), int32 0,
+  int32 ticks in the block, int32 record number (from 0), int32 block number within the record, int16 channel count,
+  uint8 1, int32 offset of the block's first sub-block in Blocks_0`;
+* per channel: an object id, the data-type tag (`0x80020001` int16), float64 1,
+  float64 0, `int32 samples` twice, 14 bytes (min/max, not interpreted), then the
+  units object (new in the first block: `0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2,
+  float64 LSB`, 16 bytes, base units string, `float64 slope, float64 offset,
+  int32 mode, int32, int32 flags` (and one more int32 in v15), units string, four calibration strings, one
+  zero byte; a plain id afterwards); every channel but the last ends with
+  `uint8 1, int32` offset of the next channel's sub-block;
+* comments: `int16 n`, then per comment `int16 id, int16 channel (−1 = all),
+  uint16 tick in the block, string` (v10) or, as in §3.3, `int32 2, int32 0,
+  int32 id, int16 channel, uint16 tick in the block, tagged string` (v15).
+
+A record is the run of blocks that carry its number; the float64 before the `int32 0` is −2 on its first block. The channel
+titles close the stream: `int32 N, int32 −N` and N strings, then 16 bytes.
 
 ## 4. The `Blocks_0` stream: sample data
 
