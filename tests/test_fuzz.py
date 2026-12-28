@@ -51,7 +51,8 @@ MEMORY_LIMIT = 256 * 1024 ** 2  # peak Python/numpy allocation while reading one
 @functools.lru_cache(maxsize=None)
 def bases() -> dict[str, bytes]:
     """The undamaged documents, once per session: the three .adicht layouts, a fragmented
-    container, a file with channels below the tick rate and a LabChart for Mac document."""
+    container, the older formats v10 and v15, a file with channels below the tick rate and a
+    LabChart for Mac document."""
     folder = tempfile.mkdtemp(prefix="adichtion-fuzz-")
     channels, records = make_document()
     out = {}
@@ -59,6 +60,19 @@ def bases() -> dict[str, bytes]:
                      "legacy": dict(version=29, layout="legacy"), "fragmented": dict(version=29, fragment=True)}.items():
         path = os.path.join(folder, name + ".adicht")
         write_synthetic(path, channels, records, **kw)
+        with open(path, "rb") as fh:
+            out[name] = fh.read()
+    # the older formats (docs/FORMAT.md §1.6, §3.8), with a units conversion that changes and a two-page cluster map
+    rng = np.random.default_rng(19)
+    orecords = []
+    for ticks, new_units in ((40000, {}), (5000, {0: ("mmHg", 60.0, 0.0)}), (20000, {})):
+        r = SynthRecord(ticks, comments=[(10, -1, "start"), (ticks - 5, 1, ""), (ticks - 5, 0, "stop")], new_units=new_units)
+        r.data = {c: np.cumsum(rng.integers(-5, 6, ticks)) for c in range(3)}
+        orecords.append(r)
+    for name, version in {"v10": 10, "v15": 15}.items():
+        path = os.path.join(folder, name + ".adicht")
+        write_synthetic(path, [SynthChannel("A", units=("g", 2.0, 0.5)), SynthChannel("B"), SynthChannel("C", range_volts=0.2)],
+                        orecords, version=version, cluster_size=1024, fragment=version == 15)
         with open(path, "rb") as fh:
             out[name] = fh.read()
     # channels below the tick rate, with blocks of their own (docs/FORMAT.md §4.4): three such blocks of the
@@ -164,8 +178,8 @@ def mutation(draw, size: int):
         return kind, (draw(st.integers(0, size - 1)), draw(st.integers(1, 4096)))
     if kind == "swap":
         return kind, (draw(st.integers(0, size - 1)), draw(st.integers(0, size - 1)), draw(st.integers(1, 4096)))
-    if kind == "header":        # the container header and root entry, where every field matters
-        return kind, (draw(st.integers(0x80, 0xB8 + 160 - 8)), draw(st.sampled_from(EXTREMES)))
+    if kind == "header":        # the container header and root entry (which ends last in v10 and v15), where every field matters
+        return kind, (draw(st.integers(0x80, 0x108 + 128 - 8)), draw(st.sampled_from(EXTREMES)))
     return kind, (draw(st.integers(0, size - 8)), draw(st.sampled_from(EXTREMES)))
 
 

@@ -12,6 +12,11 @@ Verified on:
 | 2 recordings from 2022–23 (PowerLab 16/35, spirometry + mouth pressure, video) | 8.1.16 | v29 | 4096 B | 1000 Hz | 3 × int16 |
 | 11 recordings from 2016–17 (diaphragm EMG, oesophageal/gastric pressure, spirometry) | 8.1.x | v26 | 1024 B | 4000 Hz | 9–11 × int16 + 9–14 × float32 |
 
+Older LabChart releases wrote the formats v10 and v15, which have another
+container (§1.6) and another `Map` stream (§3.8) around the same sample data
+(§4). They are known from three recordings of a contributor, not from files
+available here.
+
 LabChart for Mac's own documents are a different, big-endian format; they are
 described in [`MAC_FORMAT.md`](MAC_FORMAT.md) and read through the same API.
 
@@ -98,11 +103,16 @@ storage is absent. They hold data, titles, units conversions, block indexes
 and comments, but no channel-setup XML, no device settings and no video
 stream.
 
-### 1.6 Legacy containers (formats v10 and v15)
+### 1.6 The containers of older LabChart releases (formats v10 and v15)
 
-Verified on two v10 recordings (one record and two records) and one v15 recording, all
-`Chart Data 3.3.4` saved by older LabChart releases, each against the same file re-saved by LabChart 8 as v29: the `Blocks_0` streams
-are byte-identical and the exports of both files are identical.
+Known from a contributor (GitHub pull request #3), who described the layout from
+three recordings of theirs: two v10 files (one with one record; one with two
+records and a cluster map of two pages) and one v15 file, all `Chart Data
+3.3.N`. Each was compared there with the same file re-saved by LabChart 8 as v29
+(§8). None of the recordings is available here, where only synthetic files have
+been read (`synth.write_synthetic(version=10)` and `version=15`). An older
+container is known by a version of 19 or less in the header; versions other than
+10 and 15 have not been seen, and are refused by the magic of their Map stream.
 
 * The v15 container is laid out as v10; only its Map stream differs (§3.8).
 * Header: `0x80` version 10 (or 15), `0x84` header size 512, `0x88` chunk 65536,
@@ -112,7 +122,7 @@ are byte-identical and the exports of both files are identical.
 * Clusters: the first cluster after the header is **cluster 1**
   (`offset = 512 + (c − 1) × cluster_size`) and holds the first page of the
   cluster map, with the same `(next, prev)` entries as §1.3. Page k > 0 sits in
-  cluster `k × cluster_size / 8`, the first cluster it describes (verified on a
+  cluster `k × cluster_size / 8`, the first cluster it describes (seen in the
   file with two pages: 4096 clusters of 16 KiB).
 * Directory entries are **128 bytes**: name (UTF-16LE, 64 bytes; the bytes after
   its NUL are left-over memory), `0x44` int32 first cluster, `0x48` int32 type,
@@ -300,31 +310,63 @@ had them, cut or not).
 Trailer: v26 — 16 zero bytes; v29 — `int64` (≈ total raw sample bytes),
 `int64` (size of `Blocks_0`), tagged empty string.
 
-### 3.8 The legacy `Map` streams (v10 and v15)
+### 3.8 The `Map` streams of the older formats (v10 and v15)
 
-Magic `aa aa 08 55` (v10) or `aa aa 0d 55` (v15), then the header of §3.1 (`"ADInstruments Chart Data"`, version
-3.3.N, N = recorded channels) and `int32 n, int32 −n` (blocks in the file). In v10 strings
-are `int32 length` (NUL included) + Latin-1 bytes, without the tag of §2; in v15 they are the
-tagged UTF-16 strings of §2. The
-stream is laid out **block by block**:
+From the same three recordings as §1.6, and **inferred** where nothing else is
+said. The stream has the magic `aa aa 08 55` (v10) or `aa aa 0d 55` (v15), the
+header of §3.1 (`"ADInstruments Chart Data"`, version 3.3.N, N = recorded
+channels) with one zero byte after the version instead of nine, and
+`int32 n, int32 −n` (n = blocks in the file). In v10 strings are `int32 length`
+(NUL included) + Latin-1 bytes, without the tag of §2; in v15 they are the tagged
+UTF-16 strings of §2. The rest is laid out **block by block**, not record by
+record:
 
-* block header: `int32 1, float64 tick period, float64 record start (Unix UTC),
-  float64 (UTC − local), float64 (−2 on the first block of a record, else 0), int32 0,
-  int32 ticks in the block, int32 record number (from 0), int32 block number within the record, int16 channel count,
-  uint8 1, int32 offset of the block's first sub-block in Blocks_0`;
-* per channel: an object id, the data-type tag (`0x80020001` int16), float64 1,
-  float64 0, `int32 samples` twice, 14 bytes (min/max, not interpreted), then the
-  units object (new in the first block: `0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2,
-  float64 LSB`, 16 bytes, base units string, `float64 slope, float64 offset,
-  int32 mode, int32, int32 flags` (and one more int32 in v15), units string, four calibration strings, one
-  zero byte; a plain id afterwards); every channel but the last ends with
-  `uint8 1, int32` offset of the next channel's sub-block;
+* block header: `int32 1, float64 tick period (s), float64 record start (Unix
+  UTC), float64 (UTC − local, s), float64 (−2 on the first block of a record,
+  else 0), int32 0, int32 ticks in the block, int32 record number (from 0), int32
+  block number within the record, int16 channel count, uint8 1, int32 offset of
+  the block's first sub-block in Blocks_0`;
+* per channel: an int32 id, the data-type tag (`0x80020001` int16), float64 1,
+  float64 0, `int32 samples` twice, 14 bytes (they should hold the min/max of the
+  block, but are not interpreted), then the units object: a new one the first
+  time (`0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2, float64 LSB`, some
+  bytes that are not interpreted, base units string, `float64 slope, float64
+  offset, int32 mode, int32, int32 flags` (and one more int32 in v15), units
+  string, four calibration strings, one zero byte), the plain id of an earlier
+  one afterwards; every channel but the last ends with `uint8 1, int32` offset
+  of the next channel's sub-block;
 * comments: `int16 n`, then per comment `int16 id, int16 channel (−1 = all),
   uint16 tick in the block, string` (v10) or, as in §3.3, `int32 2, int32 0,
   int32 id, int16 channel, uint16 tick in the block, tagged string` (v15).
 
-A record is the run of blocks that carry its number; the float64 before the `int32 0` is −2 on its first block. The channel
-titles close the stream: `int32 N, int32 −N` and N strings, then 16 bytes.
+A record is the run of blocks that carry its number. The channel titles close the
+stream: `int32 N, int32 −N` and N strings, then 16 bytes.
+
+**How it is read.** No total in the stream is known to say how long a record is
+or where the next block begins, so the reader searches for what is constant (the
+block headers; in every channel entry the tag, float64 1 and float64 0) and then
+checks what it found against the samples:
+
+* the sub-blocks in `Blocks_0` must divide over the blocks into the header's
+  number of channels, and every block must hold the samples its ticks call for. A
+  block header that was missed or misread is found this way;
+* a tick period must be between 0.1 µs and an hour, and the same in all blocks of
+  a record; a record start may be anything from 1970 on, since the clock of an
+  old PC with a flat battery says 1970 or 1980;
+* a channel gets, in every record, the units object its own entries refer to
+  there, so a conversion changed between two records is followed. One that
+  changes within a record is refused: the later formats have one per channel and
+  record (§3.4), and so has this library;
+* where the entries cannot be followed, the units objects are matched to the
+  channels by their order if there are exactly as many of them as channels;
+  otherwise the samples are given in counts. `ChartData.has_entries` tells the
+  two cases apart, and the viewer's information panel says so;
+* a block whose comments cannot be read is an error, never a block without
+  comments.
+
+The min/max of a block are found by decoding it, since the stored ones are not
+understood. For the same reason `adichtion check` cannot compare the samples of
+such a file with anything (§9.3).
 
 ## 4. The `Blocks_0` stream: sample data
 
@@ -541,6 +583,16 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   such channel has been seen), the alignment of their samples to the ticks, how
   many samples LabChart stores at the end of a record and how LabChart's own
   export up-samples such a channel have not been checked against a file here.
+* The older formats v10 and v15 (§1.6, §3.8) are known from one contributor's
+  three recordings, all with int16 channels sampled at the tick rate. Not
+  settled: the 14 bytes per channel entry that should hold the block's min/max;
+  how many bytes lie between the LSB and the base units of a units object (the
+  contributor's description said 16, the writer in their test wrote 25, which
+  are the fields of §3.5 without its uint8; the reader looks for the string);
+  what calculated channels or channels below the tick rate look like; which
+  titles belong to the recorded channels when an input in the middle is off (the
+  stream holds more titles than channels, and the reader takes the first ones);
+  and whether v11 to v14 or v16 to v19 exist.
 * The `IncMap` stream (empty in all files) and the settings streams of v29
   files (display scales, hardware channel map, Data Pad) are not read. A v29
   file with calculated channels has not been seen; when one turns up,
@@ -584,6 +636,15 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   (`synth.write_synthetic(slow_placement=)`: after the record block in which
   they fill up, or before the record's first block; `tests/test_slow_channels.py`),
   and the fuzzing of §9.1.
+* **The older formats v10 and v15**: three recordings, read by the contributor
+  who described them (GitHub pull request #3) and compared with the same files
+  re-saved by LabChart 8 as v29: the `Blocks_0` streams are byte-identical, and
+  records, channels, comments and the CSV export of every record are the same.
+  That checks the container, the sample data, the units conversion and the
+  comments against LabChart itself, for the version of the reader submitted
+  there; the checks of §3.8 were added afterwards. Here only synthetic round
+  trips (`synth.build_old_container`, `synth.build_old_map_stream`;
+  `tests/test_v10.py`) and the fuzzing of §9.1.
 * **Calculated channels**: on the longest record of each of the eleven 2016
   files, every float32 channel is reproduced from the other channels by a
   standard calculation, exactly or within half a count of the raw inputs
@@ -605,8 +666,8 @@ still opens may give wrong sample values (the damage was not detectable from
 the file's own structure); `adichtion check` finds those through the stored
 min/max (§3.3). This is tested, not assumed: `tests/test_fuzz.py` mutates
 synthetic documents of every layout (v29, v26, the legacy layout, a fragmented
-container, a file with channels below the tick rate and a LabChart for Mac
-document) with bit flips, truncation, zeroed
+container, the older formats v10 and v15, a file with channels below the tick
+rate and a LabChart for Mac document) with bit flips, truncation, zeroed
 and 0xFF runs, swapped runs and extreme values in header and length fields,
 reads every channel of every record and the block min/max, and requires the
 result within 20 s and 256 MiB of allocation. The quick run (150 cases plus
@@ -621,6 +682,8 @@ fixed sweeps) is part of `pytest -q`; `--runslow` adds 3000 random cases.
 | directory: a table entry outside the file | ignored: the entry is not a table (as before) | |
 | `Map`/`Blocks_0` missing from the directory | `AdichtFile` | `AdichtFormatError` |
 | Map stream grammar | `parse_chart_data` (falls back to the scan of §3 where the grammar fails) | `ChartDataError` |
+| Map stream of an older format (§3.8): no block header, a tick rate or units conversion that changes within a record, comments that cannot be read | `parse_v10` | `ChartDataError` |
+| an older format: a block header missed, or one with another tick count than its samples | `AdichtFile` at opening | `AdichtFormatError`, `BlocksFormatError` |
 | a channel below the tick rate whose rate, tick count or block index does not fit its record (§4.4) | `parse_chart_data` | `ChartDataError` |
 | block index points outside `Blocks_0` or at no sub-block header (`n`, `−n`) | `AdichtFile` at opening | `BlocksFormatError` |
 | a sub-block's sample count is negative or does not fit its block's ticks | `AdichtFile` and `SubBlockIndex` at opening | `BlocksFormatError` |
@@ -646,7 +709,10 @@ min/max stored for it) or `DAMAGED` (exit code 1 for both of the last two). It
 stops earlier, with exit code 1 and no verdict, when the file cannot be read at
 all from the disk, when its Map stream was read by the scan (nothing to check
 against) or when the block index and the `Blocks_0` chain disagree; a chain
-that cannot be walked at all counts as `DAMAGED`. For
+that cannot be walked at all counts as `DAMAGED`. For a file of an older format
+(§3.8) the last line is `VERDICT: readable, not compared` (exit code 0): every
+block decodes and lies where the Map stream says, but there is no min/max to
+compare the samples with. For
 `DAMAGED` it prints what is wrong, the part of the file (container, Map stream,
 sample data, LabChart for Mac structure) and, when the file cannot be opened,
 for every record how many of its blocks read in every channel and where the

@@ -7,21 +7,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **Legacy `.adicht` files (container format v10)**, as written by older LabChart releases (two recordings,
-  `Chart Data 3.3.4`): the shorter header, the 128-byte directory entries, the cluster map in cluster 1 and the
-  block-by-block `Map` stream (records, channels, units conversions, comments, titles) are read, with cluster maps of
-  several pages and several records; the samples were
-  already in the known `Blocks_0` layout. Verified against the same file re-saved by LabChart 8: identical
-  exports. They used to fail with "implausible cluster size 2**0". docs/FORMAT.md §1.6 and §3.8.
-- **Legacy `.adicht` files (container format v15)**: the same container as v10, with a Map stream (magic
-  `aa aa 0d 55`) that uses tagged UTF-16 strings and v29-style comment entries. Verified on one recording against
-  its LabChart 8 copy: identical exports. `AdichtFile.parse_mode` is `"legacy"` for v10 and v15 files.
+- **`.adicht` files of older LabChart releases (formats v10 and v15) open**; they used to fail with "implausible cluster
+  size 2**0". They have a container and a `Map` stream of their own (docs/FORMAT.md §1.6 and §3.8) around the sample data
+  adichtion already knew: records, channels, units conversions, comments and titles are read, and the files can be viewed
+  and exported like any other. The formats were described and implemented by a contributor (GitHub pull request #3), who
+  compared three recordings with the same files re-saved by LabChart 8 and found identical samples, comments and exports;
+  here they have only been tested on synthetic files. `AdichtFile.parse_mode` is `"legacy"` for them. `adichtion check`
+  decodes every block of such a file and ends with "readable, not compared", since the min/max these files store are not
+  understood.
 - When a file cannot be read, the command line now shows what its header says before the error: the signature,
   the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
   the magic and version of the Map stream when the container opens (`container.header_summary`).
 
 ### Fixed
 
+- A `.adicht` file whose `Map` stream ends within its own header gives a `ChartDataError`, no longer a `struct.error`.
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
   LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command
   line, the export dialog and the status bar) now says right after "Up-sampled to N Hz" that the rule is not yet

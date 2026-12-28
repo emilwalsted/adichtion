@@ -8,6 +8,8 @@ stream) without any real recording.  It writes only what :mod:`adichtion`
 reads back; LabChart itself may or may not open the result, that is not the
 goal.  ``layout="legacy"`` writes the loose, scan-only layout the first
 version of the reader understood, to keep the fallback parser tested.
+``version=10`` and ``version=15`` write the formats of older LabChart
+releases, which have a container and a Map stream of their own.
 """
 from __future__ import annotations
 
@@ -21,7 +23,8 @@ import numpy as np
 from .blocks import (BLOCK_TICKS, FLAG_32BIT, FLAG_BASE, FLAG_PACKED, FLAG_UNPACKED, FLOAT32_PLANES,
                      INT16_PLANES, MAGIC as BLOCKS_MAGIC, WORD_SAMPLES, packbits_encode, plane_bytes)
 from .chartdata import DTYPE_TAG_BASE, ENTRY_TAG, NEW_OBJECT
-from .container import ENTRY_SIZE, HEADER_SIZE, MAGIC as CONTAINER_MAGIC, TYPE_STORAGE, TYPE_STREAM
+from .container import (ENTRY_SIZE, HEADER_SIZE, LEGACY_ENTRY_SIZE, LEGACY_MAX_VERSION, MAGIC as CONTAINER_MAGIC,
+                        TYPE_STORAGE, TYPE_STREAM)
 from .serialization import TAG
 from .video import VIDEO_GUID
 
@@ -129,6 +132,9 @@ class SynthRecord:
     # (sample k at tick k * tick_rate / rate_hz; at most ceil(ticks * rate_hz / tick_rate) of them)
     data: dict[int, np.ndarray] = field(default_factory=dict)
     videos: Optional[tuple[str, float, float, float, float]] = None      # (file name, start, stop, video start, offset)
+    # v10 and v15 only: channel -> the units conversion it has from this record on (as SynthChannel.units), a new
+    # units object in the file
+    new_units: dict[int, Optional[tuple[str, float, float]]] = field(default_factory=dict)
 
 
 def _blocks_of(r: SynthRecord) -> list[int]:
@@ -352,6 +358,126 @@ def build_video_stream(records: Sequence[SynthRecord]) -> bytes:
     return bytes(out)
 
 
+# -- the older formats (v10 and v15) ------------------------------------------------
+def _old_string(text: str, version: int) -> bytes:
+    """v15: a tagged string; v10: int32 length (NUL included) + Latin-1 bytes."""
+    if version >= 15:
+        return tagged(text)
+    raw = text.encode("latin-1") + b"\x00"
+    return struct.pack("<i", len(raw)) + raw
+
+
+def _old_units_object(oid: int, c: SynthChannel, units: Optional[tuple[str, float, float]], version: int) -> bytes:
+    name, slope, offset = units if units else ("", 1.0, 0.0)
+    out = struct.pack("<Iiid", NEW_OBJECT | oid, 4 if version >= 15 else 3, 2, c.stored_lsb) + bytes(8)
+    out += bytes.fromhex("feff4600feffc603") + bytes.fromhex("00000001000000ffff") + _old_string("V", version)
+    out += struct.pack("<dd", slope, offset) + struct.pack("<iii", 3 if units else 2, 1, -65536 if units else 0)
+    out += bytes(4) if version >= 15 else b""
+    for text in (name, *(("1 V", "0 V", f"{slope + offset:g}", f"{offset:g}") if units else ("",) * 4)):
+        out += _old_string(text, version)
+    return out + b"\x00"
+
+
+def build_old_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRecord], tick_rate: int,
+                         block_index, version: int = 10) -> bytes:
+    """The Map stream of a v10 or v15 file (``docs/FORMAT.md`` §3.8), block by block."""
+    n_ch = len(channels)
+    out = bytearray(bytes.fromhex("aaaa0d55" if version >= 15 else "aaaa0855") + struct.pack("<i", 2) + bytes(8))
+    name = b"ADInstruments Chart Data\x00"
+    out += struct.pack("<H", len(name)) + name + struct.pack("<3h", 3, 3, n_ch) + b"\x00"
+    out += counted(sum(len(_blocks_of(r)) for r in records))
+    units_ids: dict[int, int] = {}
+    next_id = cid = 1
+    for ri, r in enumerate(records):
+        t0 = 0
+        for bi, bt in enumerate(_blocks_of(r)):
+            out += struct.pack("<iddddiiiihBi", 1, 1.0 / tick_rate, r.start_utc, -r.utc_offset_s, 0.0 if bi else -2.0,
+                               0, bt, ri, bi, n_ch, 1, block_index[(ri, bi, 0)][0])
+            for ci, c in enumerate(channels):
+                out += struct.pack("<iIddii", 11 + ci, DTYPE_TAG_BASE | 1, 1.0, 0.0, bt, bt) + bytes(14)
+                if ci in units_ids and (bi or ci not in r.new_units):
+                    out += struct.pack("<I", units_ids[ci])
+                else:
+                    units_ids[ci] = next_id
+                    out += _old_units_object(next_id, c, r.new_units.get(ci, c.units), version)
+                    next_id += 1
+                if ci + 1 < n_ch:
+                    out += b"\x01" + struct.pack("<i", block_index[(ri, bi, ci + 1)][0])
+            cms = [(tk, ch, txt) for tk, ch, txt in r.comments if t0 <= tk < t0 + bt]
+            out += struct.pack("<h", len(cms))
+            for tk, ch, txt in cms:
+                head = (2, 0, cid, ch, tk - t0) if version >= 15 else (cid, ch, tk - t0)
+                out += struct.pack("<iiihH" if version >= 15 else "<hhH", *head) + _old_string(txt, version)
+                cid += 1
+            t0 += bt
+    titles = [c.title for c in channels] + [f"Channel {i + 1}" for i in range(n_ch, 16)]    # a title for every input
+    return bytes(out + counted(len(titles)) + b"".join(_old_string(t, version) for t in titles) + bytes(16))
+
+
+def build_old_container(streams: dict, cluster_size: int = 4096, version: int = 10, fragment: bool = False) -> bytes:
+    """The container of a v10 or v15 file (``docs/FORMAT.md`` §1.6): cluster 1 comes first and holds the first
+    page of the cluster map, and every later page the first cluster it describes, wherever that falls among the
+    streams.  A table comes before what it lists.  ``streams`` and ``fragment`` as in :func:`build_container`."""
+    entries_per_page = cluster_size // 8
+    clusters: dict[int, bytes] = {}
+    links: dict[int, tuple[int, int]] = {}
+    free = 2
+
+    def place(data: bytes) -> tuple[int, int]:
+        nonlocal free
+        chain: list[int] = []
+        for i in range(max(1, math.ceil(len(data) / cluster_size))):
+            if fragment and i and i % 2 == 0:
+                free += 1                                       # a cluster no chain visits
+            if free % entries_per_page == 0:
+                free += 1                                       # a page of the map
+            clusters[free] = data[i * cluster_size: (i + 1) * cluster_size]
+            chain.append(free)
+            free += 1
+        for i, c in enumerate(chain):
+            links[c] = (chain[i + 1] if i + 1 < len(chain) else 0, chain[i - 1] if i else 0)
+        return chain[0], chain[-1]
+
+    def entry(name: str, first: int, typ: int, size: int, last: int) -> bytes:
+        e = bytearray(LEGACY_ENTRY_SIZE)
+        nm = name.encode("utf-16le")
+        e[:len(nm)] = nm
+        e[len(nm) + 2: len(nm) + 10] = b"leftover"              # LabChart leaves old memory after the NUL
+        struct.pack_into("<iiii", e, 0x44, first, typ, size, last)
+        return bytes(e)
+
+    def write_storage(items: dict) -> tuple[int, int]:
+        at, _ = place(b"")                                      # the table comes first, its content when it is known
+        rows = []
+        for name, data in items.items():
+            if isinstance(data, dict):
+                tc, size = write_storage(data)
+                rows.append(entry(name, tc, TYPE_STORAGE, size, tc))
+            else:
+                first, last = place(data)
+                rows.append(entry(name, first, TYPE_STREAM, len(data), last))
+        clusters[at] = b"".join(rows)                           # no count: the storage's size gives it
+        if len(clusters[at]) > cluster_size:
+            raise ValueError(f"a directory of {len(rows)} entries does not fit in a cluster of {cluster_size} bytes")
+        return at, len(clusters[at])
+
+    root, root_size = write_storage(streams)
+    last = free - 1
+    pages = last // entries_per_page + 1
+    cmap = bytearray(pages * cluster_size)
+    struct.pack_into("<ii", cmap, 0, free, -(2 ** 31))
+    for c, (nxt, prev) in links.items():
+        struct.pack_into("<ii", cmap, c * 8, nxt, prev)
+    for k in range(pages):
+        clusters[k * entries_per_page or 1] = bytes(cmap[k * cluster_size: (k + 1) * cluster_size])
+    hdr = bytearray(HEADER_SIZE)
+    hdr[:len(CONTAINER_MAGIC)] = CONTAINER_MAGIC
+    struct.pack_into("<4i", hdr, 0x80, version, HEADER_SIZE, 65536, 0x7FFFFFFF)
+    struct.pack_into("<ii", hdr, 0x100, int(math.log2(cluster_size)), entries_per_page * pages)
+    hdr[0x108:0x108 + LEGACY_ENTRY_SIZE] = entry("ADIRootStorage", root, TYPE_STORAGE, root_size, root)
+    return bytes(hdr) + b"".join(clusters.get(c, b"").ljust(cluster_size, b"\x00") for c in range(1, last + 1))
+
+
 # -- container ------------------------------------------------------------------
 def build_container(streams: dict, cluster_size: int = 4096, version: int = 29, fragment: bool = False) -> bytes:
     """Lay out streams contiguously (cluster numbers start at 2), then the
@@ -426,19 +552,32 @@ def write_synthetic(path, channels: Sequence[SynthChannel], records: Sequence[Sy
                     cluster_size: int = 4096, version: int = 29, layout: str = "sequential",
                     video: bool = False, fragment: bool = False, slow_placement: str = "complete") -> None:
     """Write a synthetic document.  ``version`` selects the v26 or v29 flavour
-    of the Map stream (``layout="legacy"`` writes the scan-only layout);
+    of the Map stream (``layout="legacy"`` writes the scan-only layout), or with
+    10 or 15 one of the older formats: int16 channels at the tick rate, no video;
     ``video=True`` adds the video module's stream; ``fragment=True`` lays the
     streams out in non-contiguous cluster chains (see :func:`build_container`).
     Channels with a ``rate_hz`` below ``tick_rate`` are written with blocks of their own, placed in
     the chain as ``slow_placement`` says (:func:`build_blocks_stream`)."""
+    old = version <= LEGACY_MAX_VERSION
+    if old and (version not in (10, 15) or layout != "sequential" or video
+                or any(c.is_float or c.is_slow(tick_rate) for c in channels)):
+        raise ValueError("of the older formats only v10 and v15 with int16 channels at the tick rate are known")
+    if not old and any(r.new_units for r in records):
+        raise ValueError("new_units is for the older formats (v10, v15)")
     if layout == "legacy" and any(c.is_slow(tick_rate) for c in channels):
         raise ValueError("the legacy layout has no channel entries to give a channel its own rate")
     blocks, index = build_blocks_stream(channels, records, tick_rate, slow_placement)
+    if old:
+        streams = {"Settings": {"PowerLab": {"PLSettings": b"synthetic"}}, "Version": bytes(74),
+                   "Map": build_old_map_stream(channels, records, tick_rate, index, version), "Blocks_0": blocks}
+        with open(path, "wb") as fh:
+            fh.write(build_old_container(streams, cluster_size, version, fragment))
+        return
     if layout == "legacy":
         mp = build_map_stream_legacy(channels, records, tick_rate)
     else:
         mp = build_map_stream(channels, records, tick_rate, index, len(blocks), version)
-    streams: dict = {"Version": tagged("adichtion synthetic"), "Map": mp, "Blocks_0": blocks}
+    streams = {"Version": tagged("adichtion synthetic"), "Map": mp, "Blocks_0": blocks}
     if video:
         streams["ChildDocuments"] = {"ADIStdPart4": build_video_stream(records)}
     with open(path, "wb") as fh:

@@ -27,7 +27,8 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
 2. `serialization.py`, `chartdata.py`, `model.py` — the `Map` stream
    (records, blocks, comments, channel entries with units objects, block
    index and channel-setup XML, titles) into plain dataclasses that carry no
-   file handles or arrays; sequential grammar first, scanning as a fallback.
+   file handles or arrays; sequential grammar first, scanning as a fallback, and
+   a parser of its own for the older formats v10 and v15.
 3. `blocks.py` — sub-block index and the PackBits/bit-plane decoders
    (int16 and float32). Stateless numpy.
    `macdoc.py` is layers 1–3 for LabChart for Mac documents: their chunks into
@@ -160,6 +161,13 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `SubBlockIndex` keeps such sub-blocks in `OwnBlocks`, and `index.any_own_blocks()` lets the hot paths skip the
   per-record questions for every other file. `tests/test_slow_channels.py` covers the reader, `check`, `verify`, the
   exports, `infer`, `bench` and the viewer's curves, `tests/ui/test_slow_channels_ui.py` the `MainWindow`.
+- **The older formats v10 and v15** (`docs/FORMAT.md` §1.6 and §3.8, `docs/beslutninger.md` 2026-12-28): known from a
+  contributor's three recordings, only synthetic files here (`synth.write_synthetic(version=10)` or `15`,
+  `tests/test_v10.py`, `tests/ui/test_old_formats_ui.py`). `chartdata.parse_v10` searches the Map stream, which has no
+  total to check the search by, so what it finds is checked against the samples (`AdichtFile.__init__`): keep those
+  checks when the search changes. `parse_mode` is `"legacy"`, which is not `write_synthetic(layout="legacy")` (that one
+  gives `"scan"`); ask `chart.has_entries` whether there are channel entries. Their stored min/max are not understood:
+  the index is NaN, and `adichtion check` says "readable, not compared".
 - Mac documents: calculated channels are listed with `channel_definition(c)` and
   never recomputed (Emil, 29-09-2026: not now, maybe later). Their movies are
   timed by the per-frame capture stamps of the movie's "Synchronisation track"

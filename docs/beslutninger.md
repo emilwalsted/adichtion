@@ -2,6 +2,36 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2026-12-28 — The older formats v10 and v15 are read, and what does not fit is refused
+
+GitHub pull request #3, from a user with three recordings saved by older LabChart releases (`Chart Data 3.3.N`), which
+have another container and another Map stream around the same sample data (docs/FORMAT.md §1.6 and §3.8). 1.2.0 refused
+them ("implausible cluster size 2**0"). The contributor compared each recording with the same file re-saved by LabChart
+8: identical samples, records, comments and exports. No such file is available here. What follows was decided when the
+pull request was reviewed.
+
+- **The Map stream is searched, and the result is checked against the samples.** The stream holds no total that would
+  show a block header was missed. The pull request took what the search found, so a missed header could give a file that
+  opened with too many channels and the wrong samples in them. Now the channel count of the header must fit the
+  sub-blocks (as for v26 and v29), and every block must hold the samples its ticks call for (`BlocksFormatError`).
+- **A channel's units conversion is the one its own entries refer to, record by record.** The pull request matched the
+  units objects to the channels by their order in the file and used them for every record, so a conversion changed
+  between two records was ignored: right samples, wrong values. The order is still used where the entries cannot be
+  followed, but only when there are exactly as many objects as channels; otherwise the channels are in counts.
+- **What cannot be read is an error, not a gap:** a tick rate or a units conversion that changes within a record, and
+  comments that cannot be read (their block was read as having none). A record start of 1980 is accepted: that is what a
+  PC with a flat clock battery says.
+- **`adichtion check` ends with "readable, not compared"** for such a file. It compares the Map stream's sub-block
+  offsets with the `Blocks_0` chain and decodes every block, but the stored min/max are not understood, so "match" would
+  say more than was checked.
+- **`parse_mode` is `"legacy"`** (the contributor's choice), and `ChartData.has_entries` says whether the channel entries
+  were read. It is not the synthetic writer's `layout="legacy"`, which is the scan's layout and gives `"scan"`.
+- **The writer of the old formats is in `synth.py`** (`write_synthetic(version=10)` or `15`) like that of every other
+  layout, so the damage tests and the viewer tests cover them. It writes only what has been seen: int16 channels at the
+  tick rate, no video.
+- **v26 and v29 files read exactly as before:** the synthetic writer's existing documents are byte-identical, and so is
+  everything the API returns for them.
+
 ## 2026-12-08 — Channels sampled below the tick rate are read through blocks of their own
 
 A user's LabChart 8 for Windows file (v29, eight channels at 2000 Hz and eight int16 channels at 2 Hz; GitHub issue #1)
