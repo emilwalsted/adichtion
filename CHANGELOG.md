@@ -7,12 +7,20 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Channels under the wrong names.** When a channel had been switched off in every record of a `.adicht` file, 1.2.0
+  and earlier could open the file with each channel after it under the name of the channel before, and did not say so:
+  the pressure was shown and exported as "Volume [cmH2O]". Where the records stored different channels, the values could
+  be wrong too. Every channel now has its own name, units and values. Those versions say "Map parsed by scan" in
+  `adichtion info` for such a file: export it again. Found with synthetic files; no recording of this kind has been
+  read here.
 - A `.adicht` file in which a record leaves channel slots inactive, or lists fewer channels than the file declares
-  (channels added after it was recorded), opens; it was refused with "sub-blocks cannot be divided". The layout is known
-  from the recordings of the contributor who added it (GitHub pull request #2) and has only been tested on synthetic
-  files here (docs/FORMAT.md §3.4). Such a channel has no samples in that record (`Record.has_data` is false,
+  (channels added after it was recorded), opens; most were refused with "sub-blocks cannot be divided". The layout is
+  known from the recordings of the contributor who added it (GitHub pull request #2) and has only been tested on
+  synthetic files here (docs/FORMAT.md §3.4). Such a channel has no samples in that record (`Record.has_data` is false,
   `Record.read` returns nothing) and an empty column in a table with channels the record does store. Its rate, units and
   range are those of the first record that stores it (`AdichtFile.first_record`).
+- A `.adicht` file whose channel list the parser cannot follow is refused when it holds sample data for another number
+  of channels than it lists: the fallback cannot tell which are missing, and gave the others the wrong names.
 - A LabChart for Mac document with an input that was switched off in some blocks can be exported with that input and the
   others in one table; it stopped with "could not broadcast input array". Its column is empty in those blocks, and it is
   named by the units it has in the others, not by "counts".

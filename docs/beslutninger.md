@@ -5,9 +5,12 @@ Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 ## 2026-12-28 — A record can leave channels out
 
 GitHub pull request #2, from a user with LabChart for Windows recordings in which some records have inactive channel
-slots or list fewer channels than the file declares (docs/FORMAT.md §3.4). 1.2.0 refused such a file: the parser wanted
-every channel in every record, and the scan could not divide the sub-blocks. The pull request made the parser and the
-sub-block index accept them; what follows was decided when it was reviewed.
+slots or list fewer channels than the file declares (docs/FORMAT.md §3.4). 1.2.0 refused most such files: the parser
+wanted every channel in every record, and the scan could not divide the sub-blocks. Where they did divide, as when one
+channel is switched off in every record, the scan opened the file with too few channels and gave them the first titles:
+every channel after the slot had its neighbour's name, in the app and in the exports, and nothing said so. That had been
+so since 1.0.0 (seen with synthetic files). The pull request made the parser and the sub-block index accept them; what
+follows was decided when it was reviewed.
 
 - **An entry is found by its channel number, not by its place in the record's list** (`ChartData.channel_record`). With an
   inactive slot before it an entry stands one place earlier, and the pull request still looked it up by place: every
@@ -25,6 +28,9 @@ sub-block index accept them; what follows was decided when it was reviewed.
   ones it has elsewhere (it was called "counts" there); it has no samples for them to convert.
 - **`AdichtFile.has_data` is false for a slot no record stores,** as for a Mac document's calculated channels, so the app
   and the exports leave it out; `Record.has_data` asks one record.
+- **The scan refuses a file that holds sample data for another number of channels than its header lists**
+  (`ChartDataError`). It counts the channels by dividing the sub-blocks and cannot know which are missing; an error is
+  better than a signal under another channel's name. A header without a usable count is still accepted.
 - **Files whose records store every channel read exactly as before:** the synthetic writer's existing documents are
   byte-identical, and so is everything the API returns for them. The layout itself is known from the contributor's
   report; only synthetic files have been read here.

@@ -416,8 +416,9 @@ user to export that channel on its own.
 The scan of §3, the fallback for a Map stream that does not follow the
 grammar, knows no channel rates. It refuses such a file when the sub-blocks do
 not divide evenly over the record blocks it finds (as with the reported file:
-83,392 sub-blocks over none), but where they happen to divide it can read the
-sample data wrongly without noticing (§9.2).
+83,392 sub-blocks over none) or divide into another number of channels than the
+header lists, but where they happen to give that number it can read the sample
+data wrongly without noticing (§9.2).
 
 ### 4.5 Calculated channels
 
@@ -605,7 +606,7 @@ fixed sweeps) is part of `pytest -q`; `--runslow` adds 3000 random cases.
 | block index points outside `Blocks_0` or at no sub-block header (`n`, `−n`) | `AdichtFile` at opening | `BlocksFormatError` |
 | a sub-block's sample count is negative or does not fit its block's ticks | `AdichtFile` and `SubBlockIndex` at opening | `BlocksFormatError` |
 | a block of a channel below the tick rate holding another number of samples than its block index entry counts | `SubBlockIndex` at opening | `BlocksFormatError` |
-| a file with channels below the tick rate (§4.4) or left out of a record (§3.4) whose Map stream the grammar cannot read | the scan: sub-blocks that do not divide over the record blocks | `BlocksFormatError`; where they divide, not always detected: the samples can be read wrongly |
+| a file with channels below the tick rate (§4.4) or left out of a record (§3.4) whose Map stream the grammar cannot read | the scan: sub-blocks that do not divide over the record blocks, or that give another number of channels than the header lists | `BlocksFormatError`, `ChartDataError`; where they give the listed number, not detected: the samples can be read wrongly |
 | a packed body too small for its sample count (PackBits expands at most 2 bytes into 129) | decoding the block, before allocating | `BlocksFormatError` |
 | bit planes or an unpacked body too short for the sample count | decoding the block | `BlocksFormatError` |
 | a body whose PackBits stream is short but whose planes still fit | not detected: the missing planes read as zero; `check` sees the min/max differ | |

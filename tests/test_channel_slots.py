@@ -254,6 +254,57 @@ def test_infer_and_bench_run(doc, capsys):
     assert report["file"]["sample_rates_hz"] == [100.0, 1000.0] and report["file"]["channels_with_data"] == 4
 
 
+# -- a channel switched off throughout ------------------------------------------------------------------
+@pytest.fixture(params=[26, 29])
+def volume_off(request, tmp_path):
+    """Four channels, the second switched off in both records.  Every record then stores three, so the sub-blocks
+    divide evenly: adichtion 1.2.0 and earlier read the file by the scan as three channels with the first three
+    titles, and showed and exported the pressure as the volume."""
+    channels = [SynthChannel("Flow", units=("L/s", 2.0, 0.0)), SynthChannel("Volume", units=("L", 3.0, 0.0)),
+                SynthChannel("Pressure", units=("cmH2O", 50.0, 0.0)), SynthChannel("CO2", units=("kPa", 5.0, 0.0))]
+    records = [SynthRecord(n, data={c: np.arange(n) % 500 + 1000 * c for c in (0, 2, 3)}) for n in (40_000, 20_000)]
+    path = tmp_path / f"volume_off_v{request.param}.adicht"
+    write_synthetic(path, channels, records, tick_rate=TICK, version=request.param)
+    return str(path), channels, records
+
+
+def test_a_channel_switched_off_throughout_leaves_the_others_their_names(volume_off, tmp_path):
+    path, channels, records = volume_off
+    with AdichtFile(path) as f:
+        assert f.parse_mode == "sequential"
+        assert [c.title for c in f.channels] == ["Flow", "Volume", "Pressure", "CO2"]
+        assert [f.has_data(c) for c in range(4)] == [True, False, True, True]
+        for rec, src in zip(f.records, records):
+            for c in (0, 2, 3):
+                assert np.array_equal(rec.read_raw(c), src.data[c])
+                name, slope, _offset = channels[c].units
+                np.testing.assert_allclose(rec.read(c), slope * src.data[c] * channels[c].stored_lsb, rtol=1e-12)
+                assert rec.value_label(c) == name
+        out = tmp_path / "out.csv"
+        export_selections(f, whole_file(f), [0, 2, 3], out, fmt="csv")
+    assert out.read_text(encoding="utf-8").startswith("block,time_s,Flow [L/s],Pressure [cmH2O],CO2 [kPa]")
+
+
+def test_the_scan_refuses_a_file_whose_channels_it_cannot_tell_apart(volume_off, tmp_path, monkeypatch, capsys):
+    """The fallback for a Map stream the grammar cannot read counts the channels by dividing the sub-blocks; when the
+    file lists another number, it cannot know which are missing, and the names would be shifted."""
+    def unreadable(mp):
+        raise ChartDataError("not by the grammar")
+    monkeypatch.setattr("adichtion.chartdata.parse_sequential", unreadable)
+    path, channels, _records = volume_off
+    with pytest.raises(ChartDataError, match="lists 4 channels but holds sample data for 3"):
+        AdichtFile(path)
+    with pytest.raises(SystemExit):
+        cli_main(["check", path])
+    assert "where: the Map stream" in capsys.readouterr().out
+    # with every channel stored, the scan still reads the file
+    everything = tmp_path / "all.adicht"
+    write_synthetic(everything, channels, [SynthRecord(5_000, data={c: np.arange(5_000) + c for c in range(4)})],
+                    tick_rate=TICK)
+    with AdichtFile(str(everything)) as f:
+        assert f.parse_mode == "scan" and [c.title for c in f.channels] == [c.title for c in channels]
+
+
 # -- the layers below ---------------------------------------------------------------------------------
 def test_a_record_that_lists_more_slots_than_the_header_is_refused(doc):
     path, _ = doc

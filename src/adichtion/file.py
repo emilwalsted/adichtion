@@ -39,7 +39,7 @@ import numpy as np
 
 from .blocks import (BLOCK_TICKS, FLAG_32BIT, FLAG_PACKED, FLAG_UNPACKED, HEADER_SIZE, BlocksFormatError,
                      OwnBlocks, SubBlock, SubBlockIndex, decode_subblock, iter_subblocks)
-from .chartdata import parse_chart_data
+from .chartdata import ChartDataError, parse_chart_data
 from .container import AdichtContainer, AdichtFormatError
 from .decimate import minmax_envelope, upsample_like_labchart
 from .macdoc import MacDocument, decode_mac_block, is_mac_document, read_mac_document
@@ -377,6 +377,12 @@ class AdichtFile:
             if self.chart.parse_mode == "sequential" and self.index.n_channels != self.chart.n_channels:
                 raise AdichtFormatError(f"{self.index.n_channels} channels of sample data for "
                                         f"{self.chart.n_channels} channel entries")
+            if self.chart.parse_mode == "scan" and self.index.n_channels != self.chart.n_channels > 0:
+                # the scan counts the channels by dividing the sub-blocks: with one left out it cannot know which,
+                # and the channels after it would get their neighbours' titles
+                raise ChartDataError(f"the file lists {self.chart.n_channels} channels but holds sample data for "
+                                     f"{self.index.n_channels}, and its Map stream cannot be read well enough to tell "
+                                     f"which is which")
             self.videos = read_videos(self._container)
         except Exception:
             self._blocks = b""              # drop our own window first; the container releases its views
