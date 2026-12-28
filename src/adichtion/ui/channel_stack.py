@@ -785,10 +785,10 @@ class ChannelStack(QWidget):
             self.cursorChanged.emit(None)
             self.selectionChanged.emit(None)
             return
-        rec0 = f.records[0] if f.records else None
         for c in range(f.n_channels):
-            rate = rec0.sample_rate_hz(c) if rec0 else 0.0
-            units = rec0.value_label(c) if rec0 else ""
+            rec = f.records[f.first_record(c)] if f.records else None
+            rate = rec.sample_rate_hz(c) if rec else 0.0
+            units = rec.value_label(c) if rec else ""
             colour = self._pal["cycle"][c % len(self._pal["cycle"])]
             p = ChannelPlot(c, f.channel_titles[c], rate, units, f.index.channel_dtype(c), colour, self._pal, self)
             p.vb.drag_selects = self._drag_selects

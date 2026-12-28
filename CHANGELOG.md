@@ -7,9 +7,15 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- A `.adicht` record may leave channel slots inactive, or list fewer channels than the file declares (channels added
-  after the record). Those records no longer fail with "sub-blocks cannot be divided": such a slot stores no samples
-  in that record (`samples_per_tick` is 0, `Record.read` returns nothing) and the other channels read as before.
+- A `.adicht` file in which a record leaves channel slots inactive, or lists fewer channels than the file declares
+  (channels added after it was recorded), opens; it was refused with "sub-blocks cannot be divided". The layout is known
+  from the recordings of the contributor who added it (GitHub pull request #2) and has only been tested on synthetic
+  files here (docs/FORMAT.md §3.4). Such a channel has no samples in that record (`Record.has_data` is false,
+  `Record.read` returns nothing) and an empty column in a table with channels the record does store. Its rate, units and
+  range are those of the first record that stores it (`AdichtFile.first_record`).
+- A LabChart for Mac document with an input that was switched off in some blocks can be exported with that input and the
+  others in one table; it stopped with "could not broadcast input array". Its column is empty in those blocks, and it is
+  named by the units it has in the others, not by "counts".
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
   LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command
   line, the export dialog and the status bar) now says right after "Up-sampled to N Hz" that the rule is not yet

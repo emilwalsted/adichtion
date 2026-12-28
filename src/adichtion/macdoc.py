@@ -180,6 +180,10 @@ class MacBlockIndex:
     def has_data(self, channel: int) -> bool:
         return any(dec[channel] for dec in self._decimation)
 
+    def first_record(self, channel: int) -> Optional[int]:
+        """The first record that stores the channel; None when no record does."""
+        return next((r for r, dec in enumerate(self._decimation) if dec[channel]), None)
+
     def channel_dtype(self, channel: int) -> str:
         """``"int16"`` for a channel with stored ADC samples, ``"none"`` for one
         without (a calculated channel, or an input that was switched off)."""

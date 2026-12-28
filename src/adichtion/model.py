@@ -144,7 +144,9 @@ class RecordInfo:
     stream_offset: int
     blocks: list[BlockInfo] = field(default_factory=list)
     comments: list[Comment] = field(default_factory=list)
-    channels: list[ChannelRecordInfo] = field(default_factory=list)   # empty for a legacy scan parse
+    # the channels the record stores, in channel order (docs/FORMAT.md §3.4: it can leave some out, so look one up with
+    # ChartData.channel_record, never by its place here); empty for a legacy scan parse
+    channels: list[ChannelRecordInfo] = field(default_factory=list)
     first_block_index: int = 0   # running block count before this record (as stored)
     version: int = 0             # record structure version (2 = v26 files, 3 = v29 files)
     name: str = ""
@@ -182,8 +184,11 @@ class ChartData:
         return [c for r in self.records for c in r.comments]
 
     def channel_record(self, record: int, channel: int) -> Optional[ChannelRecordInfo]:
-        r = self.records[record]
-        return r.channels[channel] if channel < len(r.channels) else None
+        """The entry of ``channel`` in a record; None for a legacy scan parse and for a channel the record leaves out."""
+        entries = self.records[record].channels
+        if 0 <= channel < len(entries) and entries[channel].channel == channel:
+            return entries[channel]             # no slot before it is left out: nearly every record
+        return next((e for e in entries if e.channel == channel), None)
 
 
 @dataclass(frozen=True)

@@ -469,8 +469,15 @@ class AdichtFile:
 
     def has_data(self, channel: int) -> bool:
         """False for a channel whose samples the file does not store: a calculated
-        channel of a Mac document (LabChart for Mac computed those when drawing)."""
+        channel of a Mac document (LabChart for Mac computed those when drawing), or a
+        channel that no record stores.  :meth:`Record.has_data` asks one record."""
         return self.index.has_data(channel)
+
+    def first_record(self, channel: int) -> int:
+        """The first record that stores ``channel``, which says what the channel is where no record is
+        given (its rate, units and range): 0 for nearly every channel, a later one for a channel that
+        was added after the recording began (``docs/FORMAT.md`` §3.4), 0 too when no record stores it."""
+        return self.index.first_record(channel) or 0
 
     def channel_definition(self, channel: int) -> Optional[str]:
         """The calculation a Mac document stores for a calculated channel, in
@@ -490,14 +497,20 @@ class AdichtFile:
         self._range_override[channel] = range_volts
 
     def channel_record(self, record: int, channel: int) -> Optional[ChannelRecordInfo]:
-        """The Map stream's per-record description of a channel (None for a legacy parse)."""
+        """The Map stream's per-record description of a channel (None for a legacy parse, and for a
+        channel the record leaves out)."""
         return self.chart.channel_record(record, channel)
 
     def units_for(self, channel: int, record: int = 0) -> Optional[UnitsConversion]:
-        """The units object of a channel in a record.  With a legacy parse the
+        """The units object of a channel in a record; for a record that does not store the
+        channel, the one of the first record that does (it has no samples to convert there, but a
+        table of several records has one header).  With a legacy parse the
         units records are associated 1:1 in channel order when their number
         matches the channel count (best effort)."""
         cr = self.channel_record(record, channel)
+        if (cr is None or cr.dtype == "none") and self.parse_mode == "sequential":
+            cr = self.channel_record(self.first_record(channel), channel)
+            return cr.units if cr is not None else None
         if cr is not None:
             return cr.units
         recs = self.chart.units
@@ -518,9 +531,10 @@ class AdichtFile:
 
     def channel_info(self, channel: int) -> ChannelInfo:
         dtype = self.index.channel_dtype(channel)
-        spt = self.index.samples_per_tick(0, channel) if self.records else 1.0
+        first = self.first_record(channel)
+        spt = self.index.samples_per_tick(first, channel) if self.records else 1.0
         return ChannelInfo(index=channel, title=self.channel_titles[channel], dtype=dtype,
-                           units=self.units_for(channel), range_volts=self.range_volts(channel),
+                           units=self.units_for(channel, first), range_volts=self.range_volts(channel, first),
                            samples_per_tick=spt)
 
     @property
@@ -653,8 +667,9 @@ class AdichtFile:
         if cr is not None:
             mins = np.array([b.min for b in cr.blocks], dtype=np.float64)
             maxs = np.array([b.max for b in cr.blocks], dtype=np.float64)
-        else:       # a legacy (scan) parse has no per-record index: every block's min/max is "not stored"
-            mins = np.full(len(self.index.blocks_per_record[record]), np.nan)
+        else:       # a legacy (scan) parse has no per-record index: every block's min/max is "not stored";
+            #         a channel the record leaves out has no blocks
+            mins = np.full(self.index.n_blocks(record, channel), np.nan)
             maxs = mins.copy()
         missing = np.flatnonzero(np.isnan(mins) | np.isnan(maxs))
         if len(missing) and not fill:
@@ -817,14 +832,20 @@ class Record:
         return f"Record({self.index}, {self.start_local:%Y-%m-%d %H:%M:%S}, {self.duration_s:.2f} s, {len(self.comments)} comments)"
 
     # -- sample geometry -----------------------------------------------------
+    def has_data(self, channel: int) -> bool:
+        """False for a channel this record does not store, though another may (:meth:`AdichtFile.has_data`):
+        a slot that was inactive, or not there yet, when it was recorded (``docs/FORMAT.md`` §3.4)."""
+        return self.samples_per_tick(channel) > 0
+
     def samples_per_tick(self, channel: int) -> float:
+        """The channel's rate relative to the tick rate; 0 for a channel this record does not store."""
         return self.file.index.samples_per_tick(self.index, channel)
 
     def n_blocks(self, channel: int) -> int:
         """The storage blocks of ``channel`` in this record, as :meth:`AdichtFile.decode_block` numbers
         them: the record's (:attr:`block_ticks`), except for a ``.adicht`` channel sampled below the tick
         rate, which fills blocks of up to 16000 of its own samples (``docs/FORMAT.md`` §4.4) and so usually has
-        fewer."""
+        fewer, and for one the record leaves out, which has none."""
         return self.file.index.n_blocks(self.index, channel)
 
     def block_width_ticks(self, channel: int) -> float:
@@ -941,12 +962,15 @@ class Record:
         whole counts, the last sample held).  For a ``.adicht`` channel below the tick rate the
         rule is inferred, and holding its last sample over the ticks after it (it can end a few
         samples short of the record) is adichtion's choice.  NaN for a record in which such a
-        channel has no sample at all."""
+        channel has no sample at all, and for a channel the record leaves out; empty for a
+        channel no record stores."""
         stop = self.ticks if stop is None else min(stop, self.ticks)
         start = max(0, start)
         spt = self.samples_per_tick(channel)
-        if stop <= start or spt == 0:
+        if stop <= start or not self.file.has_data(channel):
             return np.zeros(0)
+        if spt == 0:
+            return np.full(stop - start, np.nan)
         if spt == 1.0:
             return self.read(channel, start, stop, units=units)
         d = int(round(1.0 / spt))

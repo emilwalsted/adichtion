@@ -2,6 +2,33 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2026-12-28 — A record can leave channels out
+
+GitHub pull request #2, from a user with LabChart for Windows recordings in which some records have inactive channel
+slots or list fewer channels than the file declares (docs/FORMAT.md §3.4). 1.2.0 refused such a file: the parser wanted
+every channel in every record, and the scan could not divide the sub-blocks. The pull request made the parser and the
+sub-block index accept them; what follows was decided when it was reviewed.
+
+- **An entry is found by its channel number, not by its place in the record's list** (`ChartData.channel_record`). With an
+  inactive slot before it an entry stands one place earlier, and the pull request still looked it up by place: every
+  channel after such a slot got its neighbour's units and scaling, so wrong values from right samples.
+- **What a channel is comes from the first record that stores it** (`AdichtFile.first_record`): the rate, units, range
+  and heading in `adichtion info`, the app and the exports. The first record of the file is not enough when a channel was
+  added later.
+- **In a table such a channel is an empty column (NaN),** as a slow channel without a sample in the record is (2026-12-08):
+  a table of several records has one header, and leaving the column out of some records would move the others. It has no
+  say in the table's rate. A record that stores none of the channels asked for gives no rows. LabChart's own export of
+  such a record has not been seen.
+- **`Record.read_ticks` returns NaN for such a channel, one per tick,** and still nothing at all for a channel no record
+  stores. This also changes LabChart for Mac documents, deliberately: an input switched off in some blocks gave an empty
+  array there, and an export of it with other channels stopped with a numpy error. Its units in those blocks are now the
+  ones it has elsewhere (it was called "counts" there); it has no samples for them to convert.
+- **`AdichtFile.has_data` is false for a slot no record stores,** as for a Mac document's calculated channels, so the app
+  and the exports leave it out; `Record.has_data` asks one record.
+- **Files whose records store every channel read exactly as before:** the synthetic writer's existing documents are
+  byte-identical, and so is everything the API returns for them. The layout itself is known from the contributor's
+  report; only synthetic files have been read here.
+
 ## 2026-12-08 — Channels sampled below the tick rate are read through blocks of their own
 
 A user's LabChart 8 for Windows file (v29, eight channels at 2000 Hz and eight int16 channels at 2 Hz; GitHub issue #1)

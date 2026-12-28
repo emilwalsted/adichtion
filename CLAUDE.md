@@ -160,6 +160,12 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `SubBlockIndex` keeps such sub-blocks in `OwnBlocks`, and `index.any_own_blocks()` lets the hot paths skip the
   per-record questions for every other file. `tests/test_slow_channels.py` covers the reader, `check`, `verify`, the
   exports, `infer`, `bench` and the viewer's curves, `tests/ui/test_slow_channels_ui.py` the `MainWindow`.
+- **A record can leave channels out** (`docs/FORMAT.md` §3.4, `docs/beslutninger.md` 2026-12-28): `AdichtFile.has_data(c)`
+  says that some record stores the channel, `Record.has_data(c)` that this one does. Look a channel's entry up with
+  `channel_record(r, c)` (None where it is left out), never by its place in `RecordInfo.channels`, and take what a channel
+  is (rate, units, range) from `AdichtFile.first_record(c)`, never from `records[0]`. In a table such a channel is NaN.
+  `synth.SynthRecord` writes such records (a channel missing from `data`, `slots=`); `tests/test_channel_slots.py` and
+  `tests/ui/test_channel_slots_ui.py` cover them.
 - Mac documents: calculated channels are listed with `channel_definition(c)` and
   never recomputed (Emil, 29-09-2026: not now, maybe later). Their movies are
   timed by the per-frame capture stamps of the movie's "Synchronisation track"

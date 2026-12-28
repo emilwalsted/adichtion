@@ -280,7 +280,8 @@ class SubBlockIndex:
     stream).  Without ``own`` the channel count is derived: the number of sub-blocks must be
     ``n_channels * total_blocks``.  That order is the chain's own when every channel is on the record's
     blocks (FORMAT.md §4), and the scan fallback passes the walk of the chain.  ``own`` gives the blocks of
-    their own by ``(record, channel)``, with ``n_channels``; :attr:`subblocks` is then every sub-block in
+    their own by ``(record, channel)``, and ``present`` the channels each record stores where a record can leave
+    some out (FORMAT.md §3.4), both with ``n_channels``; with either, :attr:`subblocks` is every sub-block in
     stream order (sorted by offset), each numbered by its place there.
     """
 
@@ -296,8 +297,11 @@ class SubBlockIndex:
         self._own_ticks: dict[tuple[int, int], tuple[int, ...]] = {}
         self._own_rate: dict[tuple[int, int], tuple[int, int]] = {}
         self._grid = self.subblocks                         # the channels on the record's blocks
-        self._column: Optional[list[list[int]]] = None      # with own: a channel's column among them (-1: own)
-        self._stride: Optional[list[int]] = None            # with own: how many there are, per record
+        # with own or a channel left out: a channel's column among them (-1: blocks of its own, -2: not stored in the
+        # record), how many there are per record, and the first record that stores each channel
+        self._column: Optional[list[list[int]]] = None
+        self._stride: Optional[list[int]] = None
+        self._first: Optional[list[Optional[int]]] = None
         # ``present``: the channels each record stores; a record may leave slots inactive or unlisted
         absent = present is not None and any(set(range(n_channels or 0)) - set(chs) for chs in present)
         if own or absent:
@@ -354,6 +358,7 @@ class SubBlockIndex:
                     k += 1
             self._column.append(column)
             self._stride.append(k)
+        self._first = [next((r for r in range(n_records) if self._column[r][ch] != -2), None) for ch in range(n_channels)]
 
     def _number_in_stream_order(self) -> None:
         """:attr:`subblocks` becomes every sub-block in stream order, each numbered by its place there (the cache
@@ -421,8 +426,8 @@ class SubBlockIndex:
                             raise BlocksFormatError(f"record {r} block {b} channel {ch}: {sb.n_samples} samples "
                                                     f"where the block index counts {n}")
 
-    def get(self, record: int, block: int, channel: int) -> SubBlock:
-        """The sub-block of the channel's ``block``-th block in ``record``."""
+    def get(self, record: int, block: int, channel: int) -> Optional[SubBlock]:
+        """The sub-block of the channel's ``block``-th block in ``record``; None for a channel the record leaves out."""
         if self._column is None:
             return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
         column = self._column[record][channel]
@@ -436,7 +441,8 @@ class SubBlockIndex:
         return [self.get(record, b, channel) for b in range(self.n_blocks(record, channel))]
 
     def n_blocks(self, record: int, channel: int) -> int:
-        """The channel's blocks in ``record``: the record's, or its own count for a channel below the tick rate."""
+        """The channel's blocks in ``record``: the record's, its own count for a channel below the tick rate, 0 for a
+        channel the record leaves out."""
         if self._column is not None and self._column[record][channel] < 0:
             return len(self._own_subs.get((record, channel), ()))
         return len(self.blocks_per_record[record])
@@ -449,6 +455,12 @@ class SubBlockIndex:
         """False for a slot the record leaves inactive or does not list: it holds no samples there."""
         return self._column is None or self._column[record][channel] != -2
 
+    def first_record(self, channel: int) -> Optional[int]:
+        """The first record that stores the channel; None when no record does (a slot that is never used)."""
+        if not 0 <= channel < self.n_channels:
+            return None
+        return 0 if self._first is None else self._first[channel]
+
     def any_own_blocks(self) -> bool:
         """Whether any channel has blocks of its own in any record (the per-record questions can then be skipped)."""
         return bool(self._own_rate)
@@ -458,11 +470,11 @@ class SubBlockIndex:
         return self._own_rate.get((record, channel)) if self._own_rate else None
 
     def channel_dtype(self, channel: int) -> str:
-        """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``
-        (decided once per channel: the sub-blocks do not change after opening)."""
+        """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``; ``"none"`` for a channel no
+        record stores (decided once per channel: the sub-blocks do not change after opening)."""
         memo = self.__dict__.setdefault("_dtype_memo", {})
         if channel not in memo:
-            memo[channel] = "int16"
+            memo[channel] = "int16" if self.has_data(channel) else "none"
             for r in range(len(self.blocks_per_record)):
                 if any(self.get(r, b, channel).is_float for b in range(self.n_blocks(r, channel))):
                     memo[channel] = "float32"
@@ -476,10 +488,10 @@ class SubBlockIndex:
             if own is not None:
                 return own[0] / own[1]
         blocks = self.blocks_per_record[record]
-        if not blocks:
-            return 1.0
         if not self.is_stored(record, channel):
             return 0.0
+        if not blocks:
+            return 1.0
         sb = self.get(record, 0, 0 if self.n_channels == 0 else channel)
         return sb.n_samples / blocks[0]
 
@@ -502,8 +514,8 @@ class SubBlockIndex:
 
     def sample_bounds(self, record: int, channel: int) -> np.ndarray:
         """The first sample of each of the channel's blocks in ``record`` and the end of the last (int64,
-        ``n_blocks + 1`` values; computed once and read-only, and shared by the channels of a record that
-        store a sample per tick)."""
+        ``n_blocks + 1`` values, so a single 0 for a channel the record leaves out; computed once and read-only,
+        and shared by the channels of a record that store a sample per tick)."""
         own = self._own_rate.get((record, channel)) if self._own_rate else None
         spt = 1.0 if own is not None else self.samples_per_tick(record, channel)
         key = (record, -1) if own is None and spt == 1.0 else (record, channel)
@@ -514,6 +526,8 @@ class SubBlockIndex:
                 subs = self._own_subs[(record, channel)]
                 counts = np.fromiter((sb.n_samples for sb in subs), dtype=np.int64, count=len(subs))
                 got = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(counts)])
+            elif not self.is_stored(record, channel):
+                got = np.zeros(1, dtype=np.int64)
             else:
                 ticks = np.cumsum([0] + self.blocks_per_record[record], dtype=np.int64)
                 if spt != 1.0:
@@ -535,6 +549,5 @@ class SubBlockIndex:
         return BLOCK_TICKS * self.block_tick_scale(record, channel)
 
     def has_data(self, channel: int) -> bool:
-        """Whether the channel stores samples in any record."""
-        return 0 <= channel < self.n_channels and any(
-            self.is_stored(r, channel) for r in range(len(self.blocks_per_record)))
+        """Whether any record stores the channel."""
+        return self.first_record(channel) is not None

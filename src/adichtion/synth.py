@@ -126,8 +126,10 @@ class SynthRecord:
     utc_offset_s: float = 3600.0
     comments: list[tuple[int, int, str]] = field(default_factory=list)   # (tick, channel or -1, text)
     # channel -> samples: ``ticks`` long, or for a channel sampled below the tick rate its own samples
-    # (sample k at tick k * tick_rate / rate_hz; at most ceil(ticks * rate_hz / tick_rate) of them)
+    # (sample k at tick k * tick_rate / rate_hz; at most ceil(ticks * rate_hz / tick_rate) of them).  A channel
+    # that is not in it is one the record does not store (docs/FORMAT.md §3.4): its slot is written as inactive
     data: dict[int, np.ndarray] = field(default_factory=dict)
+    slots: Optional[int] = None             # the channel slots the record lists (None: one per channel of the file)
     videos: Optional[tuple[str, float, float, float, float]] = None      # (file name, start, stop, video start, offset)
 
 
@@ -171,7 +173,7 @@ def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[Synt
         # the blocks of the slow channels, each with the record block after which it is written
         slow: list[tuple[int, int, int, np.ndarray]] = []
         for ci, c in enumerate(channels):
-            if not c.is_slow(tick_rate):
+            if not c.is_slow(tick_rate) or ci not in r.data:
                 continue
             x = _slow_samples(c, r, ci, tick_rate)
             s = 0
@@ -187,7 +189,7 @@ def build_blocks_stream(channels: Sequence[SynthChannel], records: Sequence[Synt
         prev_last = [0.0] * len(channels)
         for bi, bt in enumerate(blocks):
             for ci, c in enumerate(channels):
-                if c.is_slow(tick_rate):
+                if c.is_slow(tick_rate) or ci not in r.data:
                     continue
                 x = np.asarray(r.data[ci])[t0:t0 + bt]
                 put(ri, bi, ci, x, c, prev_last[ci])
@@ -263,8 +265,15 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
                 out += struct.pack("<iiihh", 2, 0, cid, ch, tk - t0) + tagged(txt)
                 cid += 1
             t0 += bt
-        out += counted(len(channels))
-        for ci, c in enumerate(channels):
+        n_slots = len(channels) if r.slots is None else r.slots
+        if not max(r.data, default=-1) < n_slots <= len(channels):
+            raise ValueError(f"record {ri + 1} lists {n_slots} of {len(channels)} channel slots, and stores channel "
+                             f"{max(r.data, default=-1) + 1}")
+        out += counted(n_slots)
+        for ci, c in enumerate(channels[:n_slots]):
+            if ci not in r.data:
+                out += b"\x00"                  # an inactive slot
+                continue
             # a channel sampled below the tick rate counts ticks at its own rate and fills blocks of up to
             # 16000 samples of its own (inferred); its block length is its tick count when that is shorter (the
             # one such file reported: one block of 10798 ticks, block length 10798; docs/FORMAT.md §4.4)
@@ -301,7 +310,7 @@ def build_map_stream(channels: Sequence[SynthChannel], records: Sequence[SynthRe
         out += tagged(c.title)
     if v29:
         raw_total = sum((len(r.data[ci]) if c.is_slow(tick_rate) else r.ticks) * (4 if c.is_float else 2)
-                        for r in records for ci, c in enumerate(channels))
+                        for r in records for ci, c in enumerate(channels) if ci in r.data)
         out += struct.pack("<qq", raw_total, blocks_size) + tagged("")
     else:
         out += bytes(16)
@@ -433,6 +442,8 @@ def write_synthetic(path, channels: Sequence[SynthChannel], records: Sequence[Sy
     the chain as ``slow_placement`` says (:func:`build_blocks_stream`)."""
     if layout == "legacy" and any(c.is_slow(tick_rate) for c in channels):
         raise ValueError("the legacy layout has no channel entries to give a channel its own rate")
+    if layout == "legacy" and any(len(r.data) < len(channels) for r in records):
+        raise ValueError("the legacy layout has no channel entries to leave a channel out of a record")
     blocks, index = build_blocks_stream(channels, records, tick_rate, slow_placement)
     if layout == "legacy":
         mp = build_map_stream_legacy(channels, records, tick_rate)
@@ -463,7 +474,9 @@ def write_large_synthetic(path, size_bytes: int, n_channels: int = 4, n_records:
     per_block = sum(len(e) for c in range(n_channels) for e in encoded[c]) / variants
     n_blocks = max(n_records, math.ceil(size_bytes / per_block))
     per_record = [n_blocks // n_records + (1 if r < n_blocks % n_records else 0) for r in range(n_records)]
-    records = [SynthRecord(k * BLOCK_TICKS, start_utc=1_700_000_000.0 + 86400 * r) for r, k in enumerate(per_record)]
+    records = [SynthRecord(k * BLOCK_TICKS, start_utc=1_700_000_000.0 + 86400 * r,
+                           data=dict.fromkeys(range(n_channels)))       # every channel stored; its samples are not held here
+               for r, k in enumerate(per_record)]
     index: dict[tuple[int, int, int], tuple[int, float, float]] = {}
     off, g = len(BLOCKS_MAGIC), 0
     for ri, k in enumerate(per_record):
@@ -551,7 +564,7 @@ class SynthMacChannel:
 @dataclass
 class SynthMacRecord:
     """One LabChart block: ``data[c]`` holds channel ``c``'s ADC counts at its own
-    rate (``ceil(ticks / d)`` values), None for a channel without data."""
+    rate (``ceil(ticks / d)`` values), None for a channel without data (in this block)."""
 
     ticks: int
     data: Sequence[Optional[np.ndarray]]
@@ -717,7 +730,7 @@ def write_mac_document(path, channels: Sequence[SynthMacChannel], records: Seque
     for ci, c in enumerate(channels):
         entries = bytearray()
         for k, (r, start, n) in enumerate(blocks):
-            if not c.decimation:
+            if not c.decimation or records[r].data[ci] is None:
                 entries += bytes(24)
                 continue
             d = c.decimation

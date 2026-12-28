@@ -166,8 +166,10 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
   every such block of a whole-file view there (some documents store no min/max at all for
   their EMG channels).
 - **Channels without data** (`AdichtFile.has_data` False: a Mac document's calculated
-  channels) get no plot and no data-panel row, and are greyed out with a note in the channel
-  and export dialogs; the file panel still lists them with their definition.
+  channels, a slot no record of a `.adicht` file stores) get no plot and no data-panel row, and
+  are greyed out with a note in the channel and export dialogs; the file panel still lists them
+  with their definition. A channel that only some blocks store has its plot, empty in the others,
+  and its heading (units, rate) from `AdichtFile.first_record(c)`, not from the first block.
 - **Mac movies are clips like any other** once timed (`VideoClip.stamped`): the panel seeks
   `offset_s + t` and its caption says "synchronised by the movie's frame stamps" instead of a
   camera delay. A movie file that exists but cannot be read (a cloud placeholder) gets its

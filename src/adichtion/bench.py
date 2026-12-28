@@ -59,7 +59,7 @@ def run_bench(path: str, width: int = DEFAULT_WIDTH, export_seconds: Optional[fl
                      "channels_with_data": len(channels), "duration_s": _round(timeline.duration_s),
                      "storage_blocks": total_blocks,
                      "tick_rates_hz": sorted({float(r.tick_rate_hz) for r in f.records}),
-                     "sample_rates_hz": sorted({float(f.records[0].sample_rate_hz(c)) for c in channels}) if f.records else [],
+                     "sample_rates_hz": sorted({float(f.records[f.first_record(c)].sample_rate_hz(c)) for c in channels}) if f.records else [],
                      "comments": sum(len(r.comments) for r in f.records)},
             "open_ms": _round(t_open),
         }
@@ -111,7 +111,7 @@ def run_bench(path: str, width: int = DEFAULT_WIDTH, export_seconds: Optional[fl
         for ri, bi in picked:
             n_samples += len(f.decode_block(ri, bi, ch))
         el = (time.perf_counter() - t) * 1000.0
-        report["decode"] = {"channel_rate_hz": float(f.records[0].sample_rate_hz(ch)), "blocks": len(picked), "total_ms": _round(el),
+        report["decode"] = {"channel_rate_hz": float(f.records[f.first_record(ch)].sample_rate_hz(ch)), "blocks": len(picked), "total_ms": _round(el),
                             "ms_per_block": _round(el / max(1, len(picked))),
                             "samples_per_block": int(n_samples / max(1, len(picked)))}
 

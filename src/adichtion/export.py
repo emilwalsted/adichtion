@@ -101,17 +101,25 @@ def _fmt(v: float, decimal: str) -> str:
     return s.replace(".", decimal) if decimal != "." else s
 
 
+def not_stored_message(f: AdichtFile, numbers: Sequence[int]) -> str:
+    """Why the channels with these 1-based numbers cannot be exported: no record of the file stores them."""
+    return (f"channel(s) {', '.join(map(str, numbers))} are not stored in this file"
+            + (" (calculated channels of a LabChart for Mac document)" if f.kind == "mac" else ""))
+
+
 def table_plan(record: Record, channels: Sequence[int]) -> tuple[float, dict[int, float]]:
     """The sampling rate of one table of ``channels`` from ``record``, and the channels it
     up-samples (channel -> its own rate).  Channels that share a rate keep it; with several
     rates the table has a row per tick and the slower channels are up-sampled by
-    :meth:`Record.read_ticks`."""
+    :meth:`Record.read_ticks`.  A channel this record leaves out (``docs/FORMAT.md`` §3.4) has no say in
+    the rate: its column is empty (NaN), and a table of only such channels has no rows."""
     missing = [c + 1 for c in channels if not record.file.has_data(c)]
     if missing:
-        raise ValueError(f"channel(s) {', '.join(map(str, missing))} are not stored in this file "
-                         "(calculated channels of a LabChart for Mac document)")
-    rates = {c: record.sample_rate_hz(c) for c in channels}
-    if len(set(rates.values())) <= 1:
+        raise ValueError(not_stored_message(record.file, missing))
+    rates = {c: record.sample_rate_hz(c) for c in channels if record.has_data(c)}
+    if not rates:
+        return record.tick_rate_hz, {}
+    if len(set(rates.values())) == 1:
         return next(iter(rates.values())), {}
     return record.tick_rate_hz, {c: r for c, r in rates.items() if r != record.tick_rate_hz}
 
@@ -147,7 +155,7 @@ def upsampling_notice(f: AdichtFile, selections: Sequence[Selection], channels: 
     if not up:
         return None
     odd = sorted({c for s in selections for c in channels
-                  if c in up and not can_upsample(f.records[s.record], c)})
+                  if c in up and f.records[s.record].has_data(c) and not can_upsample(f.records[s.record], c)})
     if odd:
         one = len(odd) == 1
         return (f"Channel{'' if one else 's'} {_channel_list([c + 1 for c in odd])} cannot share a table with channels "

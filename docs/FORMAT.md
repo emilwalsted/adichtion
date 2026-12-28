@@ -162,7 +162,7 @@ restarted).
 | object slot | v26: a small object `{int32 1, tagged string ""}` in the first record (it takes object id 1), a reference to it afterwards; v29: 0 |
 | uint32 | 0 (v26) / 0x30000000 (v29) |
 | block list | §3.3 |
-| list of channel entries | `int32 n, int32 −n` (n = channels in the header), then §3.4 |
+| list of channel entries | `int32 n, int32 −n` (n = channels in the header; fewer in a record that leaves the last ones out, §3.4), then §3.4 |
 
 Records are separated by `int32 k, int32 0` where `k` is the 1-based number
 of the record that follows; after the last record comes the `int32 −1` of the
@@ -187,11 +187,12 @@ Comment ids are global to the file and may have gaps (deleted comments).
 
 ### 3.4 Channel entries
 
-One per recorded channel, in channel order, in every record:
+One per channel, in channel order, in every record of the files listed at the
+top (a record can also leave channels out: see the end of this section):
 
 | type | content |
 |---|---|
-| uint8 | 1 |
+| uint8 | 1 (0 for an inactive slot: nothing follows, see below) |
 | uint32 | 0x801B0000 (entry tag) |
 | int32 | entry version: 2 (v26), 3 (v29) |
 | int32 | channel index (0-based) |
@@ -226,6 +227,22 @@ The index makes every block addressable without walking the `Blocks_0` chain
 and gives a free min/max envelope per 4 s (at 4 kHz) of every channel. The
 minima/maxima are exact for int16 channels and within a few float32 ulp for
 calculated channels (**verified**, all 141,056 sub-blocks of 13 files).
+
+**A record can leave channels out** (**inferred**, from a contributor's report,
+§8; no such file has been read here). An *inactive* slot is a single zero byte
+where the entry would begin with 1, and a record can list fewer slots than the
+header counts, typically when channels were added after it was recorded. Either
+way the channel has no block index and no sub-blocks in that record. The entries
+after an inactive slot keep their channel index, so an entry is found by that
+index, not by its place in the list. More slots than the header counts, or an
+entry that names another channel than its slot, is a `ChartDataError`.
+
+The reader gives a channel no samples in a record that leaves it out
+(`Record.has_data` is False, `Record.read` is empty) and an empty column (NaN)
+in a table with channels the record does store. What the channel is, its rate,
+units and range, comes from the first record that stores it
+(`AdichtFile.first_record`). A channel that no record stores has no data in the
+file at all (`AdichtFile.has_data` is False).
 
 ### 3.5 Units object
 
@@ -492,6 +509,10 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   such channel has been seen), the alignment of their samples to the ticks, how
   many samples LabChart stores at the end of a record and how LabChart's own
   export up-samples such a channel have not been checked against a file here.
+* Records that leave channels out (§3.4) are known from one contributor's
+  report only: when LabChart writes an inactive slot rather than a shorter
+  list, and what its own export writes for such a channel, have not been
+  checked against a file here.
 * The `IncMap` stream (empty in all files) and the settings streams of v29
   files (display scales, hardware channel map, Data Pad) are not read. A v29
   file with calculated channels has not been seen; when one turns up,
@@ -535,6 +556,14 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   (`synth.write_synthetic(slow_placement=)`: after the record block in which
   they fill up, or before the record's first block; `tests/test_slow_channels.py`),
   and the fuzzing of §9.1.
+* **Channels left out of a record**: 11 LabChart for Windows recordings with
+  inactive slots (and channels below the tick rate), described by the
+  contributor who read them (GitHub pull request #2): all of them open, every
+  sample equals an earlier implementation of the same reading, and one block of
+  one file agrees with LabChart's own text export to within 5e-6 on every
+  channel it stores. The recordings are clinical and cannot be shared. Here only
+  synthetic round trips (`synth.SynthRecord.slots`,
+  `tests/test_channel_slots.py`) and the fuzzing of §9.1.
 * **Calculated channels**: on the longest record of each of the eleven 2016
   files, every float32 channel is reproduced from the other channels by a
   standard calculation, exactly or within half a count of the raw inputs
@@ -556,8 +585,8 @@ still opens may give wrong sample values (the damage was not detectable from
 the file's own structure); `adichtion check` finds those through the stored
 min/max (§3.3). This is tested, not assumed: `tests/test_fuzz.py` mutates
 synthetic documents of every layout (v29, v26, the legacy layout, a fragmented
-container, a file with channels below the tick rate and a LabChart for Mac
-document) with bit flips, truncation, zeroed
+container, a file with channels below the tick rate, one whose records leave
+channels out and a LabChart for Mac document) with bit flips, truncation, zeroed
 and 0xFF runs, swapped runs and extreme values in header and length fields,
 reads every channel of every record and the block min/max, and requires the
 result within 20 s and 256 MiB of allocation. The quick run (150 cases plus
@@ -576,7 +605,7 @@ fixed sweeps) is part of `pytest -q`; `--runslow` adds 3000 random cases.
 | block index points outside `Blocks_0` or at no sub-block header (`n`, `−n`) | `AdichtFile` at opening | `BlocksFormatError` |
 | a sub-block's sample count is negative or does not fit its block's ticks | `AdichtFile` and `SubBlockIndex` at opening | `BlocksFormatError` |
 | a block of a channel below the tick rate holding another number of samples than its block index entry counts | `SubBlockIndex` at opening | `BlocksFormatError` |
-| a file with channels below the tick rate whose Map stream the grammar cannot read (§4.4) | the scan: sub-blocks that do not divide over the record blocks | `BlocksFormatError`; where they divide, not always detected: the samples can be read wrongly |
+| a file with channels below the tick rate (§4.4) or left out of a record (§3.4) whose Map stream the grammar cannot read | the scan: sub-blocks that do not divide over the record blocks | `BlocksFormatError`; where they divide, not always detected: the samples can be read wrongly |
 | a packed body too small for its sample count (PackBits expands at most 2 bytes into 129) | decoding the block, before allocating | `BlocksFormatError` |
 | bit planes or an unpacked body too short for the sample count | decoding the block | `BlocksFormatError` |
 | a body whose PackBits stream is short but whose planes still fit | not detected: the missing planes read as zero; `check` sees the min/max differ | |
