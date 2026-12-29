@@ -44,7 +44,7 @@ Run workflow*) only produces artifacts and needs no permission.
 - PyPI: `.github/workflows/publish-pypi.yml` publishes on the same `v*` tag (Trusted Publishing, environment `pypi`;
   `docs/RELEASING.md` section 6). It runs in parallel with *Build installers*: check both runs. A PyPI version can
   never be replaced, and a manual run of *Publish to PyPI* goes to TestPyPI.
-- Website: the last step of `publish-release` sends a `repository_dispatch` (`adichtion-release`) that makes
+- Website: the last step of `publish-release` starts the website's publish workflow (`workflow_dispatch`, `kind: adichtion-release`) that makes
   respmech.dk publish its Adichtion page again with the new version. Without the secret `WEBSITE_DISPATCH_TOKEN` the
   step is skipped with a notice, and an HTTP error is only a warning. The release notes on that page are added by hand.
 - Package catalogues: after the release, and after the MSI is signed,

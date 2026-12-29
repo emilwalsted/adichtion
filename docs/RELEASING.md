@@ -58,9 +58,10 @@ git push origin vX.Y.Z
 The release is created non-draft, so this *is* the publication step: ask first.
 
 The last step of `publish-release` tells the website repo (`emilwalsted/respmech-website`) to
-re-publish, by sending a `repository_dispatch` of type `adichtion-release`, so the Adichtion
-page shows the new version. It needs the repository secret `WEBSITE_DISPATCH_TOKEN`: a
-fine-grained token with *Contents: read and write* on `respmech-website` only. The step is
+re-publish, by starting its publish workflow (`workflow_dispatch` on `deploy.yml`, ref `main`,
+input `kind: adichtion-release`), so the Adichtion page shows the new version. It needs the
+repository secret `WEBSITE_DISPATCH_TOKEN`: a fine-grained token limited to `respmech-website`
+with *Actions: read and write* and nothing else (since 29-12-2026; it cannot push code there). The step is
 not fatal: without the secret it prints a notice and skips, and an HTTP error is a warning;
 the release itself is unaffected, and the page then picks the version up at the website's
 next publish.
