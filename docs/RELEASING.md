@@ -186,6 +186,13 @@ wheel is installed in an empty venv where `adichtion --version` runs and the bar
 4. Dry run: Actions ▸ *Publish to PyPI* ▸ Run workflow (publishes the version of the ref it is started on to TestPyPI;
    `skip-existing` makes a repeat harmless). Check `pip install -i https://test.pypi.org/simple/ adichtion`.
 
+The `pypi` environment accepts only `v*` tags and `main` (Settings ▸ Environments ▸ deployment branches and tags,
+30-12-2026) on top of the required reviewer, so an edited workflow on another branch cannot publish. Every action in the
+workflows is pinned to a commit with its version as a comment, because a tag can be moved: GitHub refuses anything else
+in this repository, and `tests/test_workflow_actions_pinned.py` says so before a push. To bump one, take the commit from
+`gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`, change the SHA and the comment on every line that uses the action,
+and make a dry run (step 4) before the next release when the release uses it.
+
 A PyPI version is immutable: a broken release is fixed with a patch version and a new tag, never by re-pushing the
 tag. Check that the name is free right before the first publish (`pip index versions adichtion` said "no matching
 distribution" on 2026-10-05; that does not prove nobody else has registered it).

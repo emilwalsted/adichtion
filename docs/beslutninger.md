@@ -2,6 +2,17 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2026-12-30 — Actions er låst til et commit, og kun `v*`-tags og `main` kan udgive på PyPI
+
+Emils valg efter en sikkerhedsgennemgang. Workflows brugte actions via et versionstag, og et tag kan flyttes: den, der
+styrer en actions repo, kunne have kørt sin egen kode i bygningen af en release.
+
+- **Alle actions står på et helt commit-SHA** med versionen som kommentar, også `pypa/gh-action-pypi-publish` (commit'et,
+  `v1.14.2` peger på, har sit eget image; det annoterede tags eget SHA har ikke). `tests/test_workflow_actions_pinned.py`
+  kræver det, og repoets indstilling afviser en action uden SHA.
+- **Miljøet `pypi`** tager kun imod `v*`-tags og `main`, ud over den påkrævede godkender. `testpypi` er uændret: ingen
+  installerer derfra. Opskriften på at skifte en version står i `docs/RELEASING.md` afsnit 6.
+
 ## 2026-12-08 — Channels sampled below the tick rate are read through blocks of their own
 
 A user's LabChart 8 for Windows file (v29, eight channels at 2000 Hz and eight int16 channels at 2 Hz; GitHub issue #1)
