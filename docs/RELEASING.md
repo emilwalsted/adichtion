@@ -185,6 +185,8 @@ wheel is installed in an empty venv where `adichtion --version` runs and the bar
    publish into a second go/no-go, as for RespMech).
 4. Dry run: Actions ▸ *Publish to PyPI* ▸ Run workflow (publishes the version of the ref it is started on to TestPyPI;
    `skip-existing` makes a repeat harmless). Check `pip install -i https://test.pypi.org/simple/ adichtion`.
+   Step 2 has not been done (30-12-2026): the dry run goes through the test gate, the build and the publish action's own
+   image and then stops with `invalid-publisher`. Everything up to TestPyPI's answer is tested that way.
 
 The `pypi` environment accepts only `v*` tags and `main` (Settings ▸ Environments ▸ deployment branches and tags,
 30-12-2026) on top of the required reviewer, so an edited workflow on another branch cannot publish. Every action in the
