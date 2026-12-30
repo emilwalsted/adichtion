@@ -227,6 +227,17 @@ class _ChannelSummaries:
         return True
 
 
+def _channel_dtypes(chart: ChartData) -> list[str]:
+    """The sample type of every channel, by channel number, from the first record that stores it."""
+    found: dict[int, str] = {}
+    for rec in chart.records:
+        for ch in rec.channels:
+            found.setdefault(ch.channel, ch.dtype)
+    if not found:
+        return []
+    return [found.get(ch, "int16") for ch in range(max(found) + 1)]
+
+
 def _subblocks_from_map(blocks: bytes | memoryview, chart: ChartData) -> tuple[list[SubBlock], dict[tuple[int, int], OwnBlocks]]:
     """The sub-blocks the Map stream's block index points at (one header read per sub-block, no walk of the
     chain), for :class:`SubBlockIndex`: those of the channels on the record's blocks in the order record,
@@ -355,11 +366,12 @@ class AdichtFile:
             self.zero_copy = view is not None       # None: not wanted, or no contiguous run: copy
             self._blocks: bytes | memoryview = view if view is not None else self._container.read_stream(self._blocks_entry)
             blocks_per_record = [[b.ticks for b in r.blocks] for r in self.chart.records]
-            dtypes = [c.dtype for c in self.chart.records[0].channels] if self.chart.records else None
+            dtypes = _channel_dtypes(self.chart)
             if self.chart.parse_mode == "sequential":
                 grid, own = _subblocks_from_map(self._blocks, self.chart)
                 self.index = SubBlockIndex(grid, blocks_per_record, dtypes or None, own=own,
-                                           n_channels=self.chart.n_channels)
+                                           n_channels=self.chart.n_channels,
+                                           present=[[c.channel for c in r.channels] for r in self.chart.records])
             else:
                 self.index = SubBlockIndex(list(iter_subblocks(self._blocks)), blocks_per_record, dtypes or None)
             if self.chart.parse_mode == "sequential" and self.index.n_channels != self.chart.n_channels:
@@ -580,6 +592,8 @@ class AdichtFile:
             key = mb.key
         else:
             sb = self.index.get(record, block, channel)
+            if sb is None:                  # a slot this record does not store
+                return np.zeros(0, dtype=np.int32)
             key = sb.index
         hit = self._cache.get(key)
         if hit is not None:

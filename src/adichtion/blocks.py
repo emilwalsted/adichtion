@@ -286,7 +286,8 @@ class SubBlockIndex:
 
     def __init__(self, subblocks: Sequence[SubBlock], blocks_per_record: Sequence[Sequence[int]],
                  channel_dtypes: Optional[Sequence[str]] = None,
-                 own: Optional[Mapping[tuple[int, int], OwnBlocks]] = None, n_channels: Optional[int] = None):
+                 own: Optional[Mapping[tuple[int, int], OwnBlocks]] = None, n_channels: Optional[int] = None,
+                 present: Optional[Sequence[Sequence[int]]] = None):
         self.subblocks = list(subblocks)
         self.blocks_per_record = [list(b) for b in blocks_per_record]
         total_blocks = sum(len(b) for b in self.blocks_per_record)
@@ -297,8 +298,10 @@ class SubBlockIndex:
         self._grid = self.subblocks                         # the channels on the record's blocks
         self._column: Optional[list[list[int]]] = None      # with own: a channel's column among them (-1: own)
         self._stride: Optional[list[int]] = None            # with own: how many there are, per record
-        if own:
-            self._take_own_blocks(own, n_channels, total_blocks)
+        # ``present``: the channels each record stores; a record may leave slots inactive or unlisted
+        absent = present is not None and any(set(range(n_channels or 0)) - set(chs) for chs in present)
+        if own or absent:
+            self._take_own_blocks(own or {}, n_channels, total_blocks, present)
         else:
             if total_blocks == 0 or len(self.subblocks) % total_blocks:
                 raise BlocksFormatError(
@@ -310,7 +313,7 @@ class SubBlockIndex:
         for r, blocks in enumerate(self.blocks_per_record):
             self._record_base.append(base)
             base += len(blocks) * (self.n_channels if self._stride is None else self._stride[r])
-        if own:
+        if own or absent:
             if len(self._grid) != base:
                 raise BlocksFormatError(f"{len(self._grid)} sub-blocks for {base} blocks of the channels "
                                         f"at the tick rate")
@@ -319,7 +322,7 @@ class SubBlockIndex:
         self._check_sample_counts()
 
     def _take_own_blocks(self, own: Mapping[tuple[int, int], OwnBlocks], n_channels: Optional[int],
-                         total_blocks: int) -> None:
+                         total_blocks: int, present: Optional[Sequence[Sequence[int]]] = None) -> None:
         n_own = sum(len(ob.subblocks) for ob in own.values())
         if total_blocks == 0:
             raise BlocksFormatError(f"{len(self.subblocks) + n_own} sub-blocks cannot be divided over 0 blocks")
@@ -340,8 +343,11 @@ class SubBlockIndex:
         self._column, self._stride = [], []
         for r in range(n_records):
             column, k = [], 0
+            stored = set(range(n_channels)) if present is None else set(present[r])
             for ch in range(n_channels):
-                if (r, ch) in self._own_rate:
+                if ch not in stored:
+                    column.append(-2)               # not stored in this record
+                elif (r, ch) in self._own_rate:
                     column.append(-1)
                 else:
                     column.append(k)
@@ -420,6 +426,8 @@ class SubBlockIndex:
         if self._column is None:
             return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
         column = self._column[record][channel]
+        if column == -2:
+            return None
         if column < 0:
             return self._own_subs[(record, channel)][block]
         return self._grid[self._record_base[record] + block * self._stride[record] + column]
@@ -430,12 +438,16 @@ class SubBlockIndex:
     def n_blocks(self, record: int, channel: int) -> int:
         """The channel's blocks in ``record``: the record's, or its own count for a channel below the tick rate."""
         if self._column is not None and self._column[record][channel] < 0:
-            return len(self._own_subs[(record, channel)])
+            return len(self._own_subs.get((record, channel), ()))
         return len(self.blocks_per_record[record])
 
     def has_own_blocks(self, record: int, channel: int) -> bool:
         """True for a channel sampled below the tick rate, whose blocks are its own, not the record's."""
-        return self._column is not None and self._column[record][channel] < 0
+        return self._column is not None and self._column[record][channel] == -1
+
+    def is_stored(self, record: int, channel: int) -> bool:
+        """False for a slot the record leaves inactive or does not list: it holds no samples there."""
+        return self._column is None or self._column[record][channel] != -2
 
     def any_own_blocks(self) -> bool:
         """Whether any channel has blocks of its own in any record (the per-record questions can then be skipped)."""
@@ -466,6 +478,8 @@ class SubBlockIndex:
         blocks = self.blocks_per_record[record]
         if not blocks:
             return 1.0
+        if not self.is_stored(record, channel):
+            return 0.0
         sb = self.get(record, 0, 0 if self.n_channels == 0 else channel)
         return sb.n_samples / blocks[0]
 
@@ -521,5 +535,6 @@ class SubBlockIndex:
         return BLOCK_TICKS * self.block_tick_scale(record, channel)
 
     def has_data(self, channel: int) -> bool:
-        """Every channel of a ``.adicht`` file stores its samples."""
-        return 0 <= channel < self.n_channels
+        """Whether the channel stores samples in any record."""
+        return 0 <= channel < self.n_channels and any(
+            self.is_stored(r, channel) for r in range(len(self.blocks_per_record)))

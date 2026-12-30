@@ -346,12 +346,17 @@ def _parse_record(c: _Cursor, index: int, n_channels: int, objects: _Objects) ->
     rec.blocks, rec.comments = _parse_block_list_at(c, rec)
     n_data_blocks = sum(1 for b in rec.blocks if b.ticks > 0)
     n = c.counted("channel list")
-    if n != n_channels:
+    if n > n_channels:          # slots after the last one in use may be left out
         raise ChartDataError(f"record {index} lists {n} channels, the header {n_channels}")
-    rec.channels = [_parse_channel_entry(c, rec, n_data_blocks, objects) for _ in range(n)]
-    for i, ch in enumerate(rec.channels):
+    rec.channels = []
+    for i in range(n):
+        if c.raw(1) == b"\x00":               # an inactive slot has no channel object and no samples
+            continue
+        c.o -= 1
+        ch = _parse_channel_entry(c, rec, n_data_blocks, objects)
         if ch.channel != i:
             raise ChartDataError(f"record {index}: channel entry {i} is labelled {ch.channel}")
+        rec.channels.append(ch)
     # drop empty trailing blocks: they hold no samples and no sub-blocks
     rec.blocks = [b for b in rec.blocks if b.ticks > 0]
     return rec
