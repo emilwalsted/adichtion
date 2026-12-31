@@ -570,7 +570,7 @@ _V10_HEADER = struct.Struct("<iddddiiiihBi")  # 1, period, start, tz, ?, 0, tick
 _V10_PERIODS = (1e-7, 3600.0)                 # tick periods taken for one, s: 10 MHz to a sample an hour
 # a channel entry is found by what has been the same in all of them: its data-type tag, float64 1 and float64 0
 _V10_ENTRY = re.compile(b"[\x01\x03]" + re.escape(bytes.fromhex("000280") + struct.pack("<dd", 1.0, 0.0)))
-_V10_ENTRY_UNITS = 42                         # from that tag to the units object: 4 + 2 * 8 + 2 * 4 + 14 bytes
+_V10_ENTRY_UNITS = 40                         # from that tag to the units object: 4 + 2 * 8 + 2 * 4 + 12 bytes
 _V10_NEW_UNITS = re.compile(rb"[\x00-\xff]{3}\x80[\x03\x04]\x00\x00\x00\x02\x00\x00\x00")
 
 

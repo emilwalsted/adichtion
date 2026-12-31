@@ -369,7 +369,7 @@ def _old_string(text: str, version: int) -> bytes:
 
 def _old_units_object(oid: int, c: SynthChannel, units: Optional[tuple[str, float, float]], version: int) -> bytes:
     name, slope, offset = units if units else ("", 1.0, 0.0)
-    out = struct.pack("<Iiid", NEW_OBJECT | oid, 4 if version >= 15 else 3, 2, c.stored_lsb) + bytes(8)
+    out = struct.pack("<Iiid", NEW_OBJECT | oid, 4 if version >= 15 else 3, 2, c.stored_lsb) + bytes(8) + b"\x00"
     out += bytes.fromhex("feff4600feffc603") + bytes.fromhex("00000001000000ffff") + _old_string("V", version)
     out += struct.pack("<dd", slope, offset) + struct.pack("<iii", 3 if units else 2, 1, -65536 if units else 0)
     out += bytes(4) if version >= 15 else b""
@@ -394,7 +394,7 @@ def build_old_map_stream(channels: Sequence[SynthChannel], records: Sequence[Syn
             out += struct.pack("<iddddiiiihBi", 1, 1.0 / tick_rate, r.start_utc, -r.utc_offset_s, 0.0 if bi else -2.0,
                                0, bt, ri, bi, n_ch, 1, block_index[(ri, bi, 0)][0])
             for ci, c in enumerate(channels):
-                out += struct.pack("<iIddii", 11 + ci, DTYPE_TAG_BASE | 1, 1.0, 0.0, bt, bt) + bytes(14)
+                out += struct.pack("<iIddii", 11 + ci, DTYPE_TAG_BASE | 1, 1.0, 0.0, bt, bt) + bytes(12)
                 if ci in units_ids and (bi or ci not in r.new_units):
                     out += struct.pack("<I", units_ids[ci])
                 else:

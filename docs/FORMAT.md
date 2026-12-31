@@ -327,10 +327,12 @@ record:
   block number within the record, int16 channel count, uint8 1, int32 offset of
   the block's first sub-block in Blocks_0`;
 * per channel: an int32 id, the data-type tag (`0x80020001` int16), float64 1,
-  float64 0, `int32 samples` twice, 14 bytes (they should hold the min/max of the
-  block, but are not interpreted), then the units object: a new one the first
-  time (`0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2, float64 LSB`, some
-  bytes that are not interpreted, base units string, `float64 slope, float64
+  float64 0, `int32 samples` twice, 12 bytes (`int32 0, float32 min, float32 max`
+  of the block's stored values: in v15 they equal the decoded block's min/max in
+  all 320 entries of the one v15 file; v10 writes 0x7F887000 in both, so stores
+  none; not read), then the units object: a new one the first
+  time (`0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2, float64 LSB`, then
+  26 bytes laid out as in §3.5: 8 zero bytes, uint8, int16 × 4, 9 bytes; base units string, `float64 slope, float64
   offset, int32 mode, int32, int32 flags` (and one more int32 in v15), units
   string, four calibration strings, one zero byte), the plain id of an earlier
   one afterwards; every channel but the last ends with `uint8 1, int32` offset
@@ -584,12 +586,10 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   many samples LabChart stores at the end of a record and how LabChart's own
   export up-samples such a channel have not been checked against a file here.
 * The older formats v10 and v15 (§1.6, §3.8) are known from one contributor's
-  three recordings, all with int16 channels sampled at the tick rate. Not
-  settled: the 14 bytes per channel entry that should hold the block's min/max;
-  how many bytes lie between the LSB and the base units of a units object (the
-  contributor's description said 16, the writer in their test wrote 25, which
-  are the fields of §3.5 without its uint8; the reader looks for the string);
-  what calculated channels or channels below the tick rate look like; which
+  three recordings, all with int16 channels sampled at the tick rate. Settled
+  against those files: a channel entry has 12 bytes after its sample counts (not
+  14) and a units object 26 bytes between the LSB and the base units (§3.8). Not
+  settled: what calculated channels or channels below the tick rate look like; which
   titles belong to the recorded channels when an input in the middle is off (the
   stream holds more titles than channels, and the reader takes the first ones);
   and whether v11 to v14 or v16 to v19 exist.

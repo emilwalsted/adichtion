@@ -9,7 +9,7 @@ import pytest
 
 from adichtion import AdichtContainer, AdichtFile, AdichtFormatError, AdichtionError
 from adichtion.blocks import BlocksFormatError
-from adichtion.chartdata import ChartDataError, parse_chart_data
+from adichtion.chartdata import _V10_ENTRY_UNITS, ChartDataError, parse_chart_data
 from adichtion.cli import main
 from adichtion.synth import (SynthChannel, SynthRecord, build_blocks_stream, build_old_container, build_old_map_stream,
                              write_synthetic)
@@ -162,7 +162,7 @@ def test_a_conversion_cannot_change_within_a_record(tmp_path, v10):
     records[1].new_units = {1: ("mmHg", 60.0, 0.0)}
 
     def change(mp):         # block 2 of the first record refers to channel 1's units object for channel 2
-        at = _entries(mp)[4] + 42
+        at = _entries(mp)[4] + _V10_ENTRY_UNITS
         assert struct.unpack_from("<I", mp, at) == (2,)
         return _put(mp, at, "<I", 1)
 
