@@ -359,6 +359,9 @@ def build_video_stream(records: Sequence[SynthRecord]) -> bytes:
 
 
 # -- the older formats (v10 and v15) ------------------------------------------------
+OLD_NO_MINMAX = bytes.fromhex("0070887f")       # what a v10 file has for a block's min and for its max: a float32 NaN
+
+
 def _old_string(text: str, version: int) -> bytes:
     """v15: a tagged string; v10: int32 length (NUL included) + Latin-1 bytes."""
     if version >= 15:
@@ -394,7 +397,8 @@ def build_old_map_stream(channels: Sequence[SynthChannel], records: Sequence[Syn
             out += struct.pack("<iddddiiiihBi", 1, 1.0 / tick_rate, r.start_utc, -r.utc_offset_s, 0.0 if bi else -2.0,
                                0, bt, ri, bi, n_ch, 1, block_index[(ri, bi, 0)][0])
             for ci, c in enumerate(channels):
-                out += struct.pack("<iIddii", 11 + ci, DTYPE_TAG_BASE | 1, 1.0, 0.0, bt, bt) + bytes(12)
+                out += struct.pack("<iIddiii", 11 + ci, DTYPE_TAG_BASE | 1, 1.0, 0.0, bt, bt, 0)
+                out += struct.pack("<ff", *block_index[(ri, bi, ci)][1:]) if version >= 15 else 2 * OLD_NO_MINMAX
                 if ci in units_ids and (bi or ci not in r.new_units):
                     out += struct.pack("<I", units_ids[ci])
                 else:

@@ -161,13 +161,14 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `SubBlockIndex` keeps such sub-blocks in `OwnBlocks`, and `index.any_own_blocks()` lets the hot paths skip the
   per-record questions for every other file. `tests/test_slow_channels.py` covers the reader, `check`, `verify`, the
   exports, `infer`, `bench` and the viewer's curves, `tests/ui/test_slow_channels_ui.py` the `MainWindow`.
-- **The older formats v10 and v15** (`docs/FORMAT.md` §1.6 and §3.8, `docs/beslutninger.md` 2026-12-28): known from a
-  contributor's three recordings, only synthetic files here (`synth.write_synthetic(version=10)` or `15`,
+- **The older formats v10 and v15** (`docs/FORMAT.md` §1.6 and §3.8, `docs/beslutninger.md` 2026-12-28 and 2026-12-31):
+  known from a contributor's three recordings, only synthetic files here (`synth.write_synthetic(version=10)` or `15`,
   `tests/test_v10.py`, `tests/ui/test_old_formats_ui.py`). `chartdata.parse_v10` searches the Map stream, which has no
   total to check the search by, so what it finds is checked against the samples (`AdichtFile.__init__`): keep those
   checks when the search changes. `parse_mode` is `"legacy"`, which is not `write_synthetic(layout="legacy")` (that one
-  gives `"scan"`); ask `chart.has_entries` whether there are channel entries. Their stored min/max are not understood:
-  the index is NaN, and `adichtion check` says "readable, not compared".
+  gives `"scan"`); ask `chart.has_entries` whether there are channel entries. A v15 file stores the min/max of its
+  blocks like the later formats; a v10 file stores none: its index is NaN, and `adichtion check` ends with "readable,
+  not compared".
 - Mac documents: calculated channels are listed with `channel_definition(c)` and
   never recomputed (Emil, 29-09-2026: not now, maybe later). Their movies are
   timed by the per-frame capture stamps of the movie's "Synchronisation track"

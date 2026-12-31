@@ -11,8 +11,8 @@ from adichtion import AdichtContainer, AdichtFile, AdichtFormatError, AdichtionE
 from adichtion.blocks import BlocksFormatError
 from adichtion.chartdata import _V10_ENTRY_UNITS, ChartDataError, parse_chart_data
 from adichtion.cli import main
-from adichtion.synth import (SynthChannel, SynthRecord, build_blocks_stream, build_old_container, build_old_map_stream,
-                             write_synthetic)
+from adichtion.synth import (NEW_OBJECT, SynthChannel, SynthRecord, build_blocks_stream, build_old_container,
+                             build_old_map_stream, tagged, write_synthetic)
 
 CLUSTER = 1 << 9          # small clusters: the cluster map needs several pages
 EPP = CLUSTER // 8
@@ -57,6 +57,13 @@ def _put(mp, at, fmt, *values):
     out = bytearray(mp)
     struct.pack_into(fmt, out, at, *values)
     return bytes(out)
+
+
+def _check(capsys, path):
+    """``adichtion check``: its exit code and what it printed."""
+    with pytest.raises(SystemExit) as e:
+        main(["check", str(path)])
+    return e.value.code, capsys.readouterr().out.rstrip()
 
 
 @pytest.fixture(scope="module", params=[10, 15], ids=["v10", "v15"])
@@ -114,14 +121,37 @@ def test_the_map_stream_says_where_the_sub_blocks_are(v10):
                 assert [b.offset for b in cr.blocks] == [f.index.get(rec.index, b, c).offset for b in range(len(cr.blocks))]
 
 
-def test_the_min_max_of_a_block_is_found_by_decoding_it(v10):
-    """These formats store something like a min/max per block, but it is not understood (docs/FORMAT.md §3.8)."""
+@pytest.mark.parametrize("version", [10, 15])
+def test_where_the_fields_of_a_channel_entry_are(version):
+    """The byte offsets measured on the contributor's recordings.  Reader and writer have agreed on others before, which
+    no recording had: the synthetic files read back exactly all the same."""
+    channels, records = _channels(), _records()
+    blocks, index = build_blocks_stream(channels, records)
+    mp = build_old_map_stream(channels, records, 1000, index, version)
+    x = records[0].data[0]
+    first, later = _entries(mp)[0], _entries(mp)[6]             # channel 1 in the first and in the third block
+    for at, ticks, part in ((first, 16000, x[:16000]), (later, 8000, x[32000:])):
+        assert struct.unpack_from("<iii", mp, at + 20) == (ticks, ticks, 0)
+        if version == 15:
+            assert struct.unpack_from("<ff", mp, at + 32) == (part.min(), part.max())
+        else:
+            assert struct.unpack_from("<II", mp, at + 32) == (0x7F887000, 0x7F887000)
+    assert struct.unpack_from("<Iiid", mp, first + 40) == (NEW_OBJECT | 1, 4 if version == 15 else 3, 2, LSB)
+    base = first + 40 + 20 + 26                                 # the base units string, 26 bytes after the LSB
+    assert mp[base:].startswith(b"\x02\x00\x00\x00V\x00" if version == 10 else tagged("V"))
+    assert struct.unpack_from("<I", mp, later + 40) == (1,)      # a later block refers to the object by its id
+
+
+def test_the_min_max_of_the_blocks(v10):
+    """v15 stores them; v10 does not, and they are found by decoding the blocks (docs/FORMAT.md §3.8)."""
     with AdichtFile(v10["path"]) as f:
         x = v10["data"][0][1].astype(float)
+        parts = x[:16000], x[16000:32000], x[32000:]
         lo, hi = f.block_minmax(0, 1, fill=False)
-        assert np.isnan(lo).all() and np.isnan(hi).all()
-        lo, hi = f.block_minmax(0, 1)
-        assert list(lo) == [x[:16000].min(), x[16000:32000].min(), x[32000:].min()] and hi[2] == x[32000:].max()
+        if v10["version"] == 10:
+            assert np.isnan(lo).all() and np.isnan(hi).all()
+            lo, hi = f.block_minmax(0, 1)
+        assert list(lo) == [p.min() for p in parts] and list(hi) == [p.max() for p in parts]
         t = f.block_table(0, fill=True)
         assert t.mn[0] == pytest.approx(2.0 * v10["data"][0][0][:16000].min() * LSB + 0.5)
 
@@ -309,15 +339,52 @@ def test_a_map_stream_cut_short_in_its_header(version):
 
 
 # -- the command line -----------------------------------------------------------------------
-def test_check_and_info(tmp_path, capsys, v10):
-    with pytest.raises(SystemExit) as e:
-        main(["check", v10["path"]])
-    out = capsys.readouterr().out
-    assert e.value.code == 0 and "12 blocks decoded, each where the Map stream says it is" in out
-    assert "the samples are compared with nothing" in out and out.rstrip().endswith("VERDICT: readable, not compared")
+def test_check_and_info(capsys, v10):
+    code, out = _check(capsys, v10["path"])
+    if v10["version"] == 15:
+        assert code == 0 and out == "12 blocks checked, 0 mismatches\nVERDICT: match"
+    else:
+        assert code == 0 and "12 blocks decoded, each where the Map stream says it is" in out
+        assert "the samples are compared with nothing" in out and out.endswith("VERDICT: readable, not compared")
     main(["info", v10["path"]])
     out = capsys.readouterr().out
     assert f"format v{v10['version']}, 2 records, 3 channels" in out and "2 * V + 0.5 -> g" in out
+
+
+def test_check_compares_the_samples_with_the_min_max_of_a_v15_file(tmp_path, capsys, v10):
+    """One stored max that is one count off.  In a v10 file the same bytes say nothing."""
+    records = _records()
+    x = records[0].data[1][16000:32000]                         # channel 2 in the second block
+    path = _write(tmp_path / "max.adicht", v10["version"], _channels(), records,
+                  lambda mp: _put(mp, _entries(mp)[4] + 36, "<f", float(x.max()) + 1))
+    code, out = _check(capsys, path)
+    if v10["version"] == 15:
+        assert code == 1 and out.endswith("12 blocks checked, 1 mismatches\nVERDICT: MISMATCH")
+        assert out.startswith("record 1 channel 2 block 2: decoded ")
+    else:
+        assert code == 0 and out.endswith("VERDICT: readable, not compared")
+
+
+@pytest.mark.parametrize("without, checked", [(range(12), 0), ([4], 11)], ids=["all", "one"])
+def test_check_of_a_v15_file_that_lacks_min_max(tmp_path, capsys, without, checked):
+    """Not seen, but v10 has a NaN for each: what is compared is what the verdict says."""
+    def change(mp):
+        for i in without:
+            mp = _put(mp, _entries(mp)[i] + 32, "<II", 0x7F887000, 0x7F887000)
+        return mp
+
+    records = _records()
+    path = _write(tmp_path / "none.adicht", 15, _channels(), records, change)
+    code, out = _check(capsys, path)
+    if checked:
+        assert out == "11 blocks checked, 0 mismatches, 1 blocks without a stored min/max\nVERDICT: match"
+    else:
+        assert "12 blocks decoded" in out and out.endswith("VERDICT: readable, not compared")
+    assert code == 0
+    with AdichtFile(path) as f:                                 # and the block is decoded for its min/max
+        lo, hi = f.block_minmax(0, 1)
+        x = records[0].data[1][16000:32000]
+        assert (lo[1], hi[1]) == (x.min(), x.max())
 
 
 def test_check_finds_a_map_stream_that_disagrees_with_the_samples(tmp_path, v10):

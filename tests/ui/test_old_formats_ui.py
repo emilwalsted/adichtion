@@ -1,5 +1,5 @@
-"""The viewer with a file of an older format (v10, v15; docs/FORMAT.md §3.8): it is drawn from decoded blocks, since the
-file's own min/max are not understood, and every block has the units it was recorded with."""
+"""The viewer with a file of an older format (v10, v15; docs/FORMAT.md §3.8): every block has the units it was recorded
+with.  A v15 file is drawn from its stored min/max first; a v10 file stores none and is drawn from decoded blocks."""
 import numpy as np
 import pytest
 

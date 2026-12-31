@@ -570,7 +570,8 @@ _V10_HEADER = struct.Struct("<iddddiiiihBi")  # 1, period, start, tz, ?, 0, tick
 _V10_PERIODS = (1e-7, 3600.0)                 # tick periods taken for one, s: 10 MHz to a sample an hour
 # a channel entry is found by what has been the same in all of them: its data-type tag, float64 1 and float64 0
 _V10_ENTRY = re.compile(b"[\x01\x03]" + re.escape(bytes.fromhex("000280") + struct.pack("<dd", 1.0, 0.0)))
-_V10_ENTRY_UNITS = 40                         # from that tag to the units object: 4 + 2 * 8 + 2 * 4 + 12 bytes
+_V10_ENTRY_MINMAX = 32                        # from that tag to the block's min/max: 4 + 2 * 8 + 2 * 4 + 4 bytes
+_V10_ENTRY_UNITS = 40                         # and to the units object, after the two float32
 _V10_NEW_UNITS = re.compile(rb"[\x00-\xff]{3}\x80[\x03\x04]\x00\x00\x00\x02\x00\x00\x00")
 
 
@@ -693,13 +694,14 @@ def _v10_units_at(mp: bytes, s: int, hi: int, tagged: bool = False) -> Optional[
 
 
 def _v10_entries(mp: bytes, lo: int, hi: int, n_channels: int, units: dict[int, UnitsConversion],
-                 tagged: bool = False) -> Optional[list[tuple[str, int, int]]]:
+                 tagged: bool = False) -> Optional[list[tuple[str, int, int, float, float]]]:
     """The channel entries of one block, between its header and the next (``lo`` to ``hi``): ``(data type, id of
-    its units object, offset of its sub-block)`` per channel, the offset -1 where it is not found (the first
-    channel's is in the block header).  Units objects that are new here are added to ``units`` by their id.
-    ``None`` when the entries do not follow §3.8: another number than the channels, or no units object where one,
-    or the id of an earlier one, belongs."""
-    out: list[tuple[str, int, int]] = []
+    its units object, offset of its sub-block, min, max)`` per channel, the offset -1 where it is not found (the
+    first channel's is in the block header).  The min/max are those of the stored samples in v15; v10 stores none
+    (NaN).  Units objects that are new here are added to ``units`` by their id.  ``None`` when the entries do not
+    follow §3.8: another number than the channels, or no units object where one, or the id of an earlier one,
+    belongs."""
+    out: list[tuple[str, int, int, float, float]] = []
     for m in _V10_ENTRY.finditer(mp, lo, hi):
         at = m.start() + _V10_ENTRY_UNITS
         if at + 4 > hi:
@@ -715,7 +717,8 @@ def _v10_entries(mp: bytes, lo: int, hi: int, n_channels: int, units: dict[int, 
             return None
         # the entry before ends with uint8 1, int32 offset of this one's sub-block; this one starts with an int32 id
         one, offset = struct.unpack_from("<Bi", mp, m.start() - 9)
-        out.append(("float32" if mp[m.start()] == 3 else "int16", ref, offset if out and one == 1 else -1))
+        mn, mx = struct.unpack_from("<ff", mp, m.start() + _V10_ENTRY_MINMAX) if tagged else (math.nan, math.nan)
+        out.append(("float32" if mp[m.start()] == 3 else "int16", ref, offset if out and one == 1 else -1, mn, mx))
     return out if len(out) == n_channels else None
 
 
@@ -763,7 +766,7 @@ def parse_v10(mp: bytes) -> ChartData:
     titles, titles_at = _v10_titles(mp, headers[-1][0], tagged)
     ends = [o for o, _h in headers[1:]] + [titles_at]
     objects: dict[int, UnitsConversion] = {}
-    entries: Optional[list[list[tuple[str, int, int]]]] = []        # per block; None: not to be followed
+    entries: Optional[list[list[tuple[str, int, int, float, float]]]] = []      # per block; None: not to be followed
     for (o, _h), end in zip(headers, ends):
         got = _v10_entries(mp, o + _V10_HEADER.size, end, n_channels, objects, tagged)
         if got is None:
@@ -796,7 +799,7 @@ def parse_v10(mp: bytes) -> ChartData:
                                  f"cannot be read (they should end at {ends[i]})")
         for cid, ch, tick, text in com[1]:
             r.comments.append(Comment(id=cid, record_index=r.index, channel=ch, tick=r.ticks + tick, text=text))
-        for c, (dtype, ref, at) in enumerate(entries[i] if entries is not None else ()):
+        for c, (dtype, ref, at, mn, mx) in enumerate(entries[i] if entries is not None else ()):
             if not r.blocks:
                 r.channels.append(ChannelRecordInfo(
                     channel=c, record=r.index, dtype=dtype, tick_rate_hz=rate, ticks=0, block_ticks=BLOCK_TICKS,
@@ -807,8 +810,7 @@ def parse_v10(mp: bytes) -> ChartData:
                 raise ChartDataError(f"older Map stream: the units conversion of channel {c + 1} changes within "
                                      f"record {r.index + 1}")
             info.ticks += ticks
-            info.blocks.append(ChannelBlock(ticks=ticks, min=math.nan, max=math.nan, dtype=dtype,
-                                            offset=offset if c == 0 else at))
+            info.blocks.append(ChannelBlock(ticks=ticks, min=mn, max=mx, dtype=dtype, offset=offset if c == 0 else at))
         r.blocks.append(BlockInfo(ticks=ticks, flags=0, n_comments=len(com[1])))
         r.ticks += ticks
     return ChartData(object_name=name, format_version=version, records=records, titles=titles, units=units,

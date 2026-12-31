@@ -13,6 +13,21 @@ styrer en actions repo, kunne have kørt sin egen kode i bygningen af en release
 - **Miljøet `pypi`** tager kun imod `v*`-tags og `main`, ud over den påkrævede godkender. `testpypi` er uændret: ingen
   installerer derfra. Opskriften på at skifte en version står i `docs/RELEASING.md` afsnit 6.
 
+## 2026-12-31 — The layout of a v10 or v15 channel entry is measured, and v15's min/max are read
+
+The contributor of pull request #3 ran the commit of 2026-12-28 on the three recordings. None was refused, but no channel
+entry was followed either: the units object starts 40 bytes after the data-type tag, not 42. The number came from the
+first description of the format, and the synthetic writer had the same mistake, so every test passed. With 40 the
+entries of all three are followed, every sub-block lies where they say, and the exports are still byte-identical to
+those of the LabChart 8 copies.
+
+- **A v15 file's stored min/max go into the block index**, as in v26 and v29, and `adichtion check` compares the samples
+  with them ("match" or "MISMATCH"). They are the min/max of the stored counts: equal to the decoded block's in all 320
+  entries of the one v15 recording.
+- **v10 stores none.** Both fields hold 0x7F887000 (a NaN) in every entry of the two recordings, so they are not read:
+  a block's min/max are found by decoding it.
+- **The layout is pinned in a test by byte offsets**, not only by the reader and the writer agreeing with each other.
+
 ## 2026-12-28 — The older formats v10 and v15 are read, and what does not fit is refused
 
 GitHub pull request #3, from a user with three recordings saved by older LabChart releases (`Chart Data 3.3.N`), which
@@ -32,9 +47,9 @@ pull request was reviewed.
 - **What cannot be read is an error, not a gap:** a tick rate or a units conversion that changes within a record, and
   comments that cannot be read (their block was read as having none). A record start of 1980 is accepted: that is what a
   PC with a flat clock battery says.
-- **`adichtion check` ends with "readable, not compared"** for such a file. It compares the Map stream's sub-block
-  offsets with the `Blocks_0` chain and decodes every block, but the stored min/max are not understood, so "match" would
-  say more than was checked.
+- **`adichtion check` ends with "readable, not compared"** for a v10 file. It compares the Map stream's sub-block offsets
+  with the `Blocks_0` chain and decodes every block, but such a file stores no min/max, so "match" would say more than was
+  checked. (A v15 file does: see 2026-12-31.)
 - **`parse_mode` is `"legacy"`** (the contributor's choice), and `ChartData.has_entries` says whether the channel entries
   were read. It is not the synthetic writer's `layout="legacy"`, which is the scan's layout and gives `"scan"`.
 - **The writer of the old formats is in `synth.py`** (`write_synthetic(version=10)` or `15`) like that of every other

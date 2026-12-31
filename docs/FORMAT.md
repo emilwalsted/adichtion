@@ -327,12 +327,11 @@ record:
   block number within the record, int16 channel count, uint8 1, int32 offset of
   the block's first sub-block in Blocks_0`;
 * per channel: an int32 id, the data-type tag (`0x80020001` int16), float64 1,
-  float64 0, `int32 samples` twice, 12 bytes (`int32 0, float32 min, float32 max`
-  of the block's stored values: in v15 they equal the decoded block's min/max in
-  all 320 entries of the one v15 file; v10 writes 0x7F887000 in both, so stores
-  none; not read), then the units object: a new one the first
-  time (`0x80000000 | id, int32 3 (v10) or 4 (v15), int32 2, float64 LSB`, then
-  26 bytes laid out as in §3.5: 8 zero bytes, uint8, int16 × 4, 9 bytes; base units string, `float64 slope, float64
+  float64 0, `int32 samples` twice, `int32 0, float32 min, float32 max` of the
+  block's stored values (v10 stores none: both hold 0x7F887000, a NaN), then the
+  units object: a new one the first time (`0x80000000 | id, int32 3 (v10) or 4
+  (v15), int32 2, float64 LSB`, 26 bytes laid out as in §3.5 (8 zero bytes,
+  uint8, int16 × 4, 9 bytes), base units string, `float64 slope, float64
   offset, int32 mode, int32, int32 flags` (and one more int32 in v15), units
   string, four calibration strings, one zero byte), the plain id of an earlier
   one afterwards; every channel but the last ends with `uint8 1, int32` offset
@@ -366,9 +365,11 @@ checks what it found against the samples:
 * a block whose comments cannot be read is an error, never a block without
   comments.
 
-The min/max of a block are found by decoding it, since the stored ones are not
-understood. For the same reason `adichtion check` cannot compare the samples of
-such a file with anything (§9.3).
+The min/max of a v15 file go into the block index, and `adichtion check`
+compares the samples with them, as for the later formats. The contributor found
+them equal to the decoded block's in all 320 entries of the one v15 recording. In
+a v10 file a block's min/max are found by decoding it, and `check` has nothing to
+compare the samples with (§9.3).
 
 ## 4. The `Blocks_0` stream: sample data
 
@@ -586,13 +587,12 @@ and an empty name; an unfinished capture leaves a `VidC<n>.tmp` name.
   many samples LabChart stores at the end of a record and how LabChart's own
   export up-samples such a channel have not been checked against a file here.
 * The older formats v10 and v15 (§1.6, §3.8) are known from one contributor's
-  three recordings, all with int16 channels sampled at the tick rate. Settled
-  against those files: a channel entry has 12 bytes after its sample counts (not
-  14) and a units object 26 bytes between the LSB and the base units (§3.8). Not
-  settled: what calculated channels or channels below the tick rate look like; which
-  titles belong to the recorded channels when an input in the middle is off (the
-  stream holds more titles than channels, and the reader takes the first ones);
-  and whether v11 to v14 or v16 to v19 exist.
+  three recordings, all with int16 channels sampled at the tick rate; the sizes
+  of the channel entry and the units object in §3.8 are measured on them. Not
+  settled: what calculated channels or channels below the tick rate look like;
+  which titles belong to the recorded channels when an input in the middle is off
+  (the stream holds more titles than channels, and the reader takes the first
+  ones); and whether v11 to v14 or v16 to v19 exist.
 * The `IncMap` stream (empty in all files) and the settings streams of v29
   files (display scales, hardware channel map, Data Pad) are not read. A v29
   file with calculated channels has not been seen; when one turns up,
@@ -709,10 +709,10 @@ min/max stored for it) or `DAMAGED` (exit code 1 for both of the last two). It
 stops earlier, with exit code 1 and no verdict, when the file cannot be read at
 all from the disk, when its Map stream was read by the scan (nothing to check
 against) or when the block index and the `Blocks_0` chain disagree; a chain
-that cannot be walked at all counts as `DAMAGED`. For a file of an older format
-(§3.8) the last line is `VERDICT: readable, not compared` (exit code 0): every
-block decodes and lies where the Map stream says, but there is no min/max to
-compare the samples with. For
+that cannot be walked at all counts as `DAMAGED`. For a v10 file (§3.8) the last
+line is `VERDICT: readable, not compared` (exit code 0): every block decodes and
+lies where the Map stream says, but the file stores no min/max to compare the
+samples with. For
 `DAMAGED` it prints what is wrong, the part of the file (container, Map stream,
 sample data, LabChart for Mac structure) and, when the file cannot be opened,
 for every record how many of its blocks read in every channel and where the
