@@ -58,9 +58,10 @@ git push origin vX.Y.Z
 The release is created non-draft, so this *is* the publication step: ask first.
 
 The last step of `publish-release` tells the website repo (`emilwalsted/respmech-website`) to
-re-publish, by sending a `repository_dispatch` of type `adichtion-release`, so the Adichtion
-page shows the new version. It needs the repository secret `WEBSITE_DISPATCH_TOKEN`: a
-fine-grained token with *Contents: read and write* on `respmech-website` only. The step is
+re-publish, by starting its publish workflow (`workflow_dispatch` on `deploy.yml`, ref `main`,
+input `kind: adichtion-release`), so the Adichtion page shows the new version. It needs the
+repository secret `WEBSITE_DISPATCH_TOKEN`: a fine-grained token limited to `respmech-website`
+with *Actions: read and write* and nothing else (since 29-12-2026; it cannot push code there). The step is
 not fatal: without the secret it prints a notice and skips, and an HTTP error is a warning;
 the release itself is unaffected, and the page then picks the version up at the website's
 next publish.
@@ -184,6 +185,15 @@ wheel is installed in an empty venv where `adichtion --version` runs and the bar
    publish into a second go/no-go, as for RespMech).
 4. Dry run: Actions ▸ *Publish to PyPI* ▸ Run workflow (publishes the version of the ref it is started on to TestPyPI;
    `skip-existing` makes a repeat harmless). Check `pip install -i https://test.pypi.org/simple/ adichtion`.
+   Step 2 has not been done (30-12-2026): the dry run goes through the test gate, the build and the publish action's own
+   image and then stops with `invalid-publisher`. Everything up to TestPyPI's answer is tested that way.
+
+The `pypi` environment accepts only `v*` tags and `main` (Settings ▸ Environments ▸ deployment branches and tags,
+30-12-2026) on top of the required reviewer, so an edited workflow on another branch cannot publish. Every action in the
+workflows is pinned to a commit with its version as a comment, because a tag can be moved: GitHub refuses anything else
+in this repository, and `tests/test_workflow_actions_pinned.py` says so before a push. To bump one, take the commit from
+`gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`, change the SHA and the comment on every line that uses the action,
+and make a dry run (step 4) before the next release when the release uses it.
 
 A PyPI version is immutable: a broken release is fixed with a patch version and a new tag, never by re-pushing the
 tag. Check that the name is free right before the first publish (`pip index versions adichtion` said "no matching
