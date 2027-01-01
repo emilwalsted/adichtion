@@ -5,6 +5,20 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`.adicht` files of older LabChart releases (formats v10 and v15) open**; they used to fail with "implausible cluster
+  size 2**0". They have a container and a `Map` stream of their own (docs/FORMAT.md §1.6 and §3.8) around the sample data
+  adichtion already knew: records, channels, units conversions, comments and titles are read, and the files can be viewed
+  and exported like any other. The formats were described and implemented by a contributor (GitHub pull request #3), who
+  compared three recordings with the same files re-saved by LabChart 8 and found identical samples, comments and exports;
+  here they have only been tested on synthetic files. `AdichtFile.parse_mode` is `"legacy"` for them. `adichtion check`
+  compares the samples of a v15 file with the min/max it stores, as for the later formats. A v10 file stores none: `check`
+  decodes every block of it and ends with "readable, not compared".
+- When a file cannot be read, the command line now shows what its header says before the error: the signature,
+  the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
+  the magic and version of the Map stream when the container opens (`container.header_summary`).
+
 ### Fixed
 
 - **Channels under the wrong names.** When a channel had been switched off in every record of a `.adicht` file, 1.2.0
@@ -24,6 +38,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - A LabChart for Mac document with an input that was switched off in some blocks can be exported with that input and the
   others in one table; it stopped with "could not broadcast input array". Its column is empty in those blocks, and it is
   named by the units it has in the others, not by "counts".
+- A `.adicht` file whose `Map` stream ends within its own header gives a `ChartDataError`, no longer a `struct.error`.
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
   LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command
   line, the export dialog and the status bar) now says right after "Up-sampled to N Hz" that the rule is not yet

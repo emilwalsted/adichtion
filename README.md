@@ -12,7 +12,9 @@ LabChart's own text and MATLAB exports); comments, record start times,
 channel titles, input ranges, the two-point units conversion, the per-block
 min/max index and the video-capture clips are read as well. Channels sampled
 below the others' rate keep their own sampling rate (that layout is known from
-one user's file so far, see [`docs/FORMAT.md`](docs/FORMAT.md) §4.4). The *definitions*
+one user's file so far, see [`docs/FORMAT.md`](docs/FORMAT.md) §4.4). The files of
+older LabChart releases (formats v10 and v15) open too; those formats are known from
+three recordings of one contributor (§1.6 and §3.8 there). The *definitions*
 of calculated channels are not in these files; `adichtion infer` recovers them
 from the data (Arithmetic, RMS, Integral, Spirometry Flow and Volume) and
 `adichtion macsettings` reads them from a LabChart for Mac document or
@@ -202,8 +204,8 @@ RespMech does not read it: use `tsv` for a `.txt` file RespMech can open.
 ## Tests
 
 `pytest` runs unit tests and end-to-end tests on synthetic files written by
-`adichtion.synth` (v26 and v29 flavours, and the legacy layout for the
-fallback parser), including a document whose calculated channels are built
+`adichtion.synth` (v26 and v29 flavours, the older formats v10 and v15, and
+the legacy layout for the fallback parser), including a document whose calculated channels are built
 with the standard calculations and must be recovered by `adichtion.infer`,
 and the viewer's tests (`tests/ui/`, headless with `QT_QPA_PLATFORM=offscreen`,
 skipped when PySide6 is not installed).

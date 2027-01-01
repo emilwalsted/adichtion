@@ -227,8 +227,10 @@ class InfoPanel(QWidget):
         if n_missing:
             what = "calculated channel" if f.kind == "mac" else "channel"
             parts.append(f"{n_missing} {what}{'s' if n_missing != 1 else ''} not stored")
-        if f.parse_mode != "sequential":
+        if f.parse_mode == "scan":
             parts.append("read by the fallback scanner: block index and LSBs unknown")
+        elif not f.chart.has_entries:           # a v10 or v15 file (docs/FORMAT.md §3.8)
+            parts.append("channel entries not read: units matched to the channels by their order")
         self._summary_parts = parts
         self.summary.setText(" · ".join(parts))
         self._count_videos(f, n_video)

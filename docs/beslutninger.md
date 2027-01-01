@@ -2,6 +2,62 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2026-12-31 — The layout of a v10 or v15 channel entry is measured, and v15's min/max are read
+
+The contributor of pull request #3 ran the commit of 2026-12-28 on the three recordings. None was refused, but no channel
+entry was followed either: the units object starts 40 bytes after the data-type tag, not 42. The number came from the
+first description of the format, and the synthetic writer had the same mistake, so every test passed. With 40 the
+entries of all three are followed, every sub-block lies where they say, and the exports are still byte-identical to
+those of the LabChart 8 copies.
+
+- **A v15 file's stored min/max go into the block index**, as in v26 and v29, and `adichtion check` compares the samples
+  with them ("match" or "MISMATCH"). They are the min/max of the stored counts: equal to the decoded block's in all 320
+  entries of the one v15 recording.
+- **v10 stores none.** Both fields hold 0x7F887000 (a NaN) in every entry of the two recordings, so they are not read:
+  a block's min/max are found by decoding it.
+- **The layout is pinned in a test by byte offsets**, not only by the reader and the writer agreeing with each other.
+
+## 2026-12-30 — Actions er låst til et commit, og kun `v*`-tags og `main` kan udgive på PyPI
+
+Emils valg efter en sikkerhedsgennemgang. Workflows brugte actions via et versionstag, og et tag kan flyttes: den, der
+styrer en actions repo, kunne have kørt sin egen kode i bygningen af en release.
+
+- **Alle actions står på et helt commit-SHA** med versionen som kommentar, også `pypa/gh-action-pypi-publish` (commit'et,
+  `v1.14.2` peger på, har sit eget image; det annoterede tags eget SHA har ikke). `tests/test_workflow_actions_pinned.py`
+  kræver det, og repoets indstilling afviser en action uden SHA.
+- **Miljøet `pypi`** tager kun imod `v*`-tags og `main`, ud over den påkrævede godkender. `testpypi` er uændret: ingen
+  installerer derfra. Opskriften på at skifte en version står i `docs/RELEASING.md` afsnit 6.
+
+## 2026-12-28 — The older formats v10 and v15 are read, and what does not fit is refused
+
+GitHub pull request #3, from a user with three recordings saved by older LabChart releases (`Chart Data 3.3.N`), which
+have another container and another Map stream around the same sample data (docs/FORMAT.md §1.6 and §3.8). 1.2.0 refused
+them ("implausible cluster size 2**0"). The contributor compared each recording with the same file re-saved by LabChart
+8: identical samples, records, comments and exports. No such file is available here. What follows was decided when the
+pull request was reviewed.
+
+- **The Map stream is searched, and the result is checked against the samples.** The stream holds no total that would
+  show a block header was missed. The pull request took what the search found, so a missed header could give a file that
+  opened with too many channels and the wrong samples in them. Now the channel count of the header must fit the
+  sub-blocks (as for v26 and v29), and every block must hold the samples its ticks call for (`BlocksFormatError`).
+- **A channel's units conversion is the one its own entries refer to, record by record.** The pull request matched the
+  units objects to the channels by their order in the file and used them for every record, so a conversion changed
+  between two records was ignored: right samples, wrong values. The order is still used where the entries cannot be
+  followed, but only when there are exactly as many objects as channels; otherwise the channels are in counts.
+- **What cannot be read is an error, not a gap:** a tick rate or a units conversion that changes within a record, and
+  comments that cannot be read (their block was read as having none). A record start of 1980 is accepted: that is what a
+  PC with a flat clock battery says.
+- **`adichtion check` ends with "readable, not compared"** for a v10 file. It compares the Map stream's sub-block offsets
+  with the `Blocks_0` chain and decodes every block, but such a file stores no min/max, so "match" would say more than was
+  checked. (A v15 file does: see 2026-12-31.)
+- **`parse_mode` is `"legacy"`** (the contributor's choice), and `ChartData.has_entries` says whether the channel entries
+  were read. It is not the synthetic writer's `layout="legacy"`, which is the scan's layout and gives `"scan"`.
+- **The writer of the old formats is in `synth.py`** (`write_synthetic(version=10)` or `15`) like that of every other
+  layout, so the damage tests and the viewer tests cover them. It writes only what has been seen: int16 channels at the
+  tick rate, no video.
+- **v26 and v29 files read exactly as before:** the synthetic writer's existing documents are byte-identical, and so is
+  everything the API returns for them.
+
 ## 2026-12-28 — A record can leave channels out
 
 GitHub pull request #2, from a user with LabChart for Windows recordings in which some records have inactive channel
