@@ -20,6 +20,9 @@ is written out in ``docs/FORMAT.md`` §3; in short::
 follow it, the older heuristics (scanning for records, block lists, units
 records, titles and XML by their self-checking markers) take over so that the
 samples stay readable; :attr:`ChartData.parse_mode` tells which path was used.
+
+The files of older LabChart releases (formats v10 and v15) hold the same things in another order,
+block by block; :func:`parse_v10` reads those (``docs/FORMAT.md`` §3.8).
 """
 from __future__ import annotations
 
@@ -35,7 +38,9 @@ from .model import (BlockInfo, ChannelBlock, ChannelRecordInfo, ChannelSetup, Ch
 from .serialization import TAG, iter_tagged_strings, read_prefixed
 
 BLOCK_TICKS = 16000
-STREAM_MAGICS = (bytes.fromhex("aaaa1455"), bytes.fromhex("aaaa1555"))
+V10_MAGIC = bytes.fromhex("aaaa0855")    # the older formats, docs/FORMAT.md §3.8: v10 (Latin-1 strings)
+V15_MAGIC = bytes.fromhex("aaaa0d55")    # ... and v15 (tagged UTF-16 strings, 4 int32 in the units object)
+STREAM_MAGICS = (V10_MAGIC, V15_MAGIC, bytes.fromhex("aaaa1455"), bytes.fromhex("aaaa1555"))
 
 ENTRY_TAG = 0x801B0000          # precedes every channel entry (after a 0x01 byte)
 DTYPE_TAG_BASE = 0x80020000     # channel data-type tag: | 1 = int16, | 3 = float32
@@ -117,8 +122,10 @@ class _Cursor:
 # -- header --------------------------------------------------------------------------
 def parse_header(mp: bytes) -> tuple[str, tuple[int, int, int]]:
     if mp[:4] not in STREAM_MAGICS:
-        raise ChartDataError("Map stream does not start with the aa aa 14/15 55 magic")
-    n, = struct.unpack_from("<H", mp, 0x10)
+        raise ChartDataError("Map stream does not start with the aa aa 08/0d/14/15 55 magic")
+    n = struct.unpack_from("<H", mp, 0x10)[0] if len(mp) >= 0x12 else 0
+    if len(mp) < 0x12 + n + 6:
+        raise ChartDataError(f"the Map stream is cut short in its header ({len(mp)} bytes)")
     name = mp[0x12 : 0x12 + n].rstrip(b"\x00").decode("latin-1")
     ver = struct.unpack_from("<3h", mp, 0x12 + n)
     return name, (ver[0], ver[1], ver[2])
@@ -553,10 +560,270 @@ def parse_scan(mp: bytes) -> ChartData:
                      parse_mode="scan")
 
 
+# -- the Map stream of the older formats (v10, v15) ------------------------------------------
+# Laid out block by block, not record by record (docs/FORMAT.md §3.8): every 16000-tick block repeats a header
+# (tick period, record start, time zone, ticks, record and block number, channel count, offset of its first
+# sub-block in Blocks_0), then has one entry per channel (data-type tag, sample counts, a units object or a
+# reference to one), then its comments.  Strings are int32 length (NUL included) + Latin-1 bytes, with no tag, in
+# v10 and tagged UTF-16 strings (§2) in v15.  Not to be confused with parse_scan, the "legacy heuristics" above.
+_V10_HEADER = struct.Struct("<iddddiiiihBi")  # 1, period, start, tz, ?, 0, ticks, record, block, n_channels, 1, offset
+_V10_PERIODS = (1e-7, 3600.0)                 # tick periods taken for one, s: 10 MHz to a sample an hour
+# a channel entry is found by what has been the same in all of them: its data-type tag, float64 1 and float64 0
+_V10_ENTRY = re.compile(b"[\x01\x03]" + re.escape(bytes.fromhex("000280") + struct.pack("<dd", 1.0, 0.0)))
+_V10_ENTRY_MINMAX = 32                        # from that tag to the block's min/max: 4 + 2 * 8 + 2 * 4 + 4 bytes
+_V10_ENTRY_UNITS = 40                         # and to the units object, after the two float32
+_V10_NEW_UNITS = re.compile(rb"[\x00-\xff]{3}\x80[\x03\x04]\x00\x00\x00\x02\x00\x00\x00")
+
+
+def _v10_string(mp: bytes, o: int, max_len: int = 4096, tagged: bool = False) -> Optional[tuple[str, int]]:
+    """A string of an older Map stream at ``o``: ``(text, end)`` or ``None``."""
+    if tagged:
+        if mp[o : o + 4] != TAG:
+            return None
+        return read_prefixed(mp, o + 4, max_len)
+    if o + 4 > len(mp):
+        return None
+    n, = struct.unpack_from("<i", mp, o)
+    if not (1 <= n <= max_len) or o + 4 + n > len(mp) or mp[o + 4 + n - 1] != 0:
+        return None
+    raw = mp[o + 4 : o + 4 + n - 1]
+    if any(b < 32 and b not in (9, 10, 13) for b in raw):
+        return None
+    return raw.decode("latin-1"), o + 4 + n
+
+
+def _v10_block_headers(mp: bytes, n_channels: int) -> list[tuple[int, tuple]]:
+    """``(offset, fields)`` of every block header.  One that is not recognised here is noticed when the file is
+    opened: the sub-blocks of its block are then too many for the channels (:class:`adichtion.AdichtFile`)."""
+    out = []
+    for m in re.finditer(rb"\x01\x00\x00\x00", mp):
+        o = m.start()
+        if o + _V10_HEADER.size > len(mp):
+            break
+        h = _V10_HEADER.unpack_from(mp, o)
+        _one, period, start, tz, _x, zero, ticks, rec, _blk, nch, one, offset = h
+        if (zero == 0 and one == 1 and nch == n_channels and 0 <= rec < 1_000_000
+                and _V10_PERIODS[0] <= period <= _V10_PERIODS[1]
+                and 0.0 <= start < 4.0e9                # a PC with a flat clock battery starts at 1980 (or 1970)
+                and abs(tz) <= 15 * 3600 and tz == int(tz) and 0 < ticks <= BLOCK_TICKS and offset >= 4):
+            out.append((o, h))
+    return out
+
+
+def _v10_comments(mp: bytes, end: int, lo: int, tagged: bool = False) -> Optional[tuple[int, list[tuple[int, int, int, str]]]]:
+    """The comments of a block end right before the next block header (or the titles) at ``end``:
+    ``int16 n`` then n times ``(int16 id, int16 channel, uint16 tick in block, string)`` (v10) or
+    ``(int32 2, int32 0, int32 id, int16 channel, uint16 tick in block, tagged string)`` (v15).  The list
+    is found backwards from ``end``: the last string ends there, each item's 6-byte head precedes
+    its string, and the count precedes the first item.  Returns (start, [(id, channel, tick, text)]),
+    or ``None`` when neither a comment list nor an empty one (``int16 0``) ends at ``end``: also when a
+    string ends there that is not part of such a list (its NUL looks like the ``int16 0`` of an empty one)."""
+    items: list[tuple[int, int, int, str]] = []
+    q_end = end
+    while len(items) < 1000:
+        found = None
+        a_string = False
+        for q in range(q_end - (12 if tagged else 5), max(lo, q_end - 12 - 8192) - 1, -1):
+            if tagged:
+                if mp[q : q + 4] != TAG or struct.unpack_from("<ii", mp, q + 4) != ((q_end - q - 12) // 2, -((q_end - q - 12) // 2)):
+                    continue
+                a_string = True
+            elif struct.unpack_from("<i", mp, q)[0] != q_end - q - 4:
+                continue
+            r = _v10_string(mp, q, tagged=tagged)
+            if r is None or r[1] != q_end:
+                continue
+            a_string = True
+            head = 16 if tagged else 6
+            if q - head >= lo:
+                if tagged:                            # v15: as in v29 (§3.3)
+                    two, zero, cid, ch, tick = struct.unpack_from("<iiihH", mp, q - 16)
+                    ok = two == 2 and zero == 0
+                else:
+                    cid, ch, tick = struct.unpack_from("<hhH", mp, q - 6)
+                    ok = True
+                if ok and cid >= 1 and -1 <= ch < 1024 and tick < BLOCK_TICKS:
+                    found = (q - head, (cid, ch, tick, r[0]))
+            break                                     # only one string can end at q_end
+        if found is None:
+            if items or a_string:
+                return None
+            break
+        items.insert(0, found[1])
+        q_end = found[0]
+        if q_end - 2 >= lo and struct.unpack_from("<h", mp, q_end - 2)[0] == len(items):
+            return q_end - 2, items
+    return (end - 2, []) if not items and mp[end - 2 : end] == b"\x00\x00" else None
+
+
+def _v10_units_at(mp: bytes, s: int, hi: int, tagged: bool = False) -> Optional[UnitsConversion]:
+    """The new units object at ``s`` (``None`` when there is none): ``0x80000000 | id, int32 3 (v10) or 4 (v15),
+    int32 2, float64 LSB`` ... base units string, float64 slope, float64 offset, int32 mode, int32, int32 flags
+    [, int32 in v15], units string and the four calibration strings.  What lies between the LSB and the base units
+    is not interpreted: the string is looked for."""
+    if s + 20 > hi or not _V10_NEW_UNITS.match(mp, s):
+        return None
+    n_ints = 4 if tagged else 3
+    oid = struct.unpack_from("<I", mp, s)[0] & 0x7FFFFFFF
+    lsb, = struct.unpack_from("<d", mp, s + 12)
+    for b in range(s + 20, min(s + 96, hi)):
+        base = _v10_string(mp, b, 16, tagged)
+        if base is None:
+            continue
+        j = base[1]
+        if j + 16 + 4 * n_ints > len(mp):
+            continue
+        slope, offset, mode, _i1, flags = struct.unpack_from("<ddiii", mp, j)
+        if not (math.isfinite(slope) and math.isfinite(offset) and 0 <= mode <= 8):
+            continue
+        k = j + 16 + 4 * n_ints
+        strs = []
+        while len(strs) < 5:
+            r = _v10_string(mp, k, 256, tagged)
+            if r is None:
+                break
+            strs.append(r[0])
+            k = r[1]
+        if len(strs) != 5:
+            continue
+        return UnitsConversion(base_units=base[0], units=strs[0].strip(), slope=slope, offset=offset,
+                               lsb=lsb if math.isfinite(lsb) and lsb > 0 else math.nan,
+                               mode=mode, flags=flags, calibration=tuple(strs[1:5]),
+                               object_id=oid, stream_offset=s)
+    return None
+
+
+def _v10_entries(mp: bytes, lo: int, hi: int, n_channels: int, units: dict[int, UnitsConversion],
+                 tagged: bool = False) -> Optional[list[tuple[str, int, int, float, float]]]:
+    """The channel entries of one block, between its header and the next (``lo`` to ``hi``): ``(data type, id of
+    its units object, offset of its sub-block, min, max)`` per channel, the offset -1 where it is not found (the
+    first channel's is in the block header).  The min/max are those of the stored samples in v15; v10 stores none
+    (NaN).  Units objects that are new here are added to ``units`` by their id.  ``None`` when the entries do not
+    follow §3.8: another number than the channels, or no units object where one, or the id of an earlier one,
+    belongs."""
+    out: list[tuple[str, int, int, float, float]] = []
+    for m in _V10_ENTRY.finditer(mp, lo, hi):
+        at = m.start() + _V10_ENTRY_UNITS
+        if at + 4 > hi:
+            return None
+        ref, = struct.unpack_from("<I", mp, at)
+        if ref & NEW_OBJECT:
+            new = _v10_units_at(mp, at, hi, tagged)
+            if new is None:
+                return None
+            ref = new.object_id
+            units[ref] = new
+        elif ref not in units:
+            return None
+        # the entry before ends with uint8 1, int32 offset of this one's sub-block; this one starts with an int32 id
+        one, offset = struct.unpack_from("<Bi", mp, m.start() - 9)
+        mn, mx = struct.unpack_from("<ff", mp, m.start() + _V10_ENTRY_MINMAX) if tagged else (math.nan, math.nan)
+        out.append(("float32" if mp[m.start()] == 3 else "int16", ref, offset if out and one == 1 else -1, mn, mx))
+    return out if len(out) == n_channels else None
+
+
+def _v10_titles(mp: bytes, lo: int, tagged: bool = False) -> tuple[list[str], int]:
+    """The channel table at the end: ``int32 N, int32 -N`` then N strings."""
+    for o in range(len(mp) - 8, lo - 1, -1):
+        n, neg = struct.unpack_from("<ii", mp, o)
+        if not (1 <= n <= 256 and neg == -n):
+            continue
+        k = o + 8
+        names = []
+        for _ in range(n):
+            r = _v10_string(mp, k, 256, tagged)
+            if r is None:
+                break
+            names.append(r[0])
+            k = r[1]
+        if len(names) == n:
+            return names, o
+    return [], len(mp)
+
+
+def _v10_rate(period: float) -> float:
+    """Ticks per second from the stored tick period; rounded to the uHz, which takes out what the period lost when it
+    was stored (0.001 s is 1000 Hz), except below 1 Hz, where that would be coarser than the period itself."""
+    rate = 1.0 / period
+    return round(rate, 6) if rate >= 1.0 else rate
+
+
+def parse_v10(mp: bytes) -> ChartData:
+    """The Map stream of the older formats: v10 (magic aa aa 08 55) or v15 (aa aa 0d 55).
+
+    Every block's channel entries are followed, so that a channel gets, in each record, the units object its own
+    entry names there (LabChart writes a new one when the conversion is changed).  When the entries of some block
+    cannot be followed, the records have no channel entries, and the units objects are matched to the channels by
+    their order, as in :func:`parse_scan`: only when there are exactly as many of them as channels."""
+    name, version = parse_header(mp)
+    tagged = mp[:4] == V15_MAGIC
+    n_channels = version[2]
+    if not 0 < n_channels < 1024:
+        raise ChartDataError(f"older Map stream: implausible channel count {n_channels}")
+    headers = _v10_block_headers(mp, n_channels)
+    if not headers:
+        raise ChartDataError("older Map stream: no block header found")
+    titles, titles_at = _v10_titles(mp, headers[-1][0], tagged)
+    ends = [o for o, _h in headers[1:]] + [titles_at]
+    objects: dict[int, UnitsConversion] = {}
+    entries: Optional[list[list[tuple[str, int, int, float, float]]]] = []      # per block; None: not to be followed
+    for (o, _h), end in zip(headers, ends):
+        got = _v10_entries(mp, o + _V10_HEADER.size, end, n_channels, objects, tagged)
+        if got is None:
+            entries = None
+            break
+        entries.append(got)
+    if entries is None:
+        found = (_v10_units_at(mp, m.start(), titles_at, tagged)
+                 for m in _V10_NEW_UNITS.finditer(mp, headers[0][0], titles_at))
+        units = [u for u in found if u is not None]
+    else:
+        units = list(objects.values())
+
+    records: list[RecordInfo] = []
+    current = -1
+    for i, (o, h) in enumerate(headers):
+        _one, period, start, tz, _x, _z, ticks, rec, _blk, _n, _o1, offset = h
+        rate = _v10_rate(period)
+        if not records or rec != current:            # the header numbers the records from 0
+            current = rec
+            records.append(RecordInfo(index=len(records), tick_rate_hz=rate, start_utc=start, utc_offset_s=-tz,
+                                      ticks=0, stream_offset=o, first_block_index=i, version=15 if tagged else 10))
+        r = records[-1]
+        if rate != r.tick_rate_hz:
+            raise ChartDataError(f"older Map stream: the tick rate changes within record {r.index + 1} "
+                                 f"({r.tick_rate_hz:g} and {rate:g} Hz)")
+        com = _v10_comments(mp, ends[i], o + _V10_HEADER.size, tagged)
+        if com is None:
+            raise ChartDataError(f"older Map stream: the comments of record {r.index + 1} block {len(r.blocks) + 1} "
+                                 f"cannot be read (they should end at {ends[i]})")
+        for cid, ch, tick, text in com[1]:
+            r.comments.append(Comment(id=cid, record_index=r.index, channel=ch, tick=r.ticks + tick, text=text))
+        for c, (dtype, ref, at, mn, mx) in enumerate(entries[i] if entries is not None else ()):
+            if not r.blocks:
+                r.channels.append(ChannelRecordInfo(
+                    channel=c, record=r.index, dtype=dtype, tick_rate_hz=rate, ticks=0, block_ticks=BLOCK_TICKS,
+                    samples_per_block=BLOCK_TICKS, units=objects[ref], units_ref=ref, setup=None, setup_ref=0,
+                    stream_offset=o))
+            info = r.channels[c]
+            if info.units_ref != ref:                # one conversion per channel and record, here as in LabChart
+                raise ChartDataError(f"older Map stream: the units conversion of channel {c + 1} changes within "
+                                     f"record {r.index + 1}")
+            info.ticks += ticks
+            info.blocks.append(ChannelBlock(ticks=ticks, min=mn, max=mx, dtype=dtype, offset=offset if c == 0 else at))
+        r.blocks.append(BlockInfo(ticks=ticks, flags=0, n_comments=len(com[1])))
+        r.ticks += ticks
+    return ChartData(object_name=name, format_version=version, records=records, titles=titles, units=units,
+                     setups={}, n_channels=n_channels, parse_mode="legacy")
+
+
 # -- entry point --------------------------------------------------------------------------
 def parse_chart_data(mp: bytes, strict: bool = False) -> ChartData:
     """Parse the Map stream: the full grammar first, the heuristics as a fallback
-    (``strict=True`` disables the fallback and raises instead)."""
+    (``strict=True`` disables the fallback and raises instead).  The older formats have a parser of
+    their own, known by the magic (:func:`parse_v10`)."""
+    if mp[:4] in (V10_MAGIC, V15_MAGIC):
+        return parse_v10(mp)
     try:
         return parse_sequential(mp)
     except ChartDataError:

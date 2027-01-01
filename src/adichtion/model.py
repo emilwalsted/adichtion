@@ -144,9 +144,9 @@ class RecordInfo:
     stream_offset: int
     blocks: list[BlockInfo] = field(default_factory=list)
     comments: list[Comment] = field(default_factory=list)
-    channels: list[ChannelRecordInfo] = field(default_factory=list)   # empty for a legacy scan parse
+    channels: list[ChannelRecordInfo] = field(default_factory=list)   # empty when no channel entries could be read
     first_block_index: int = 0   # running block count before this record (as stored)
-    version: int = 0             # record structure version (2 = v26 files, 3 = v29 files)
+    version: int = 0             # record structure version (2 = v26 files, 3 = v29 files; 10 and 15: the file's format)
     name: str = ""
 
     @property
@@ -174,12 +174,18 @@ class ChartData:
     units: list[UnitsConversion]            # every units object in stream order
     setups: dict[int, ChannelSetup]         # channel index -> first input setup seen (v29+ only)
     n_channels: int = 0                     # recorded channels (from the header); 0 when unknown
-    parse_mode: str = "sequential"          # "sequential" (full grammar) or "scan" (legacy heuristics)
+    parse_mode: str = "sequential"          # "sequential" (full grammar), "legacy" (v10, v15) or "scan" (heuristics)
     trailer: bytes = b""                    # bytes after the channel titles, as stored
 
     @property
     def comments(self) -> list[Comment]:
         return [c for r in self.records for c in r.comments]
+
+    @property
+    def has_entries(self) -> bool:
+        """Whether the channel entries were read, which say what a channel is in each record and where its
+        blocks are: never for a scan, and not for a v10 or v15 file whose entries could not be followed."""
+        return self.parse_mode == "sequential" or (self.parse_mode == "legacy" and any(r.channels for r in self.records))
 
     def channel_record(self, record: int, channel: int) -> Optional[ChannelRecordInfo]:
         r = self.records[record]

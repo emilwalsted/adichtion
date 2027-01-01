@@ -362,14 +362,29 @@ class AdichtFile:
                                            n_channels=self.chart.n_channels)
             else:
                 self.index = SubBlockIndex(list(iter_subblocks(self._blocks)), blocks_per_record, dtypes or None)
-            if self.chart.parse_mode == "sequential" and self.index.n_channels != self.chart.n_channels:
+            if self.chart.parse_mode != "scan" and self.index.n_channels != self.chart.n_channels:
                 raise AdichtFormatError(f"{self.index.n_channels} channels of sample data for "
                                         f"{self.chart.n_channels} channel entries")
+            if self.chart.parse_mode == "legacy":
+                self._check_block_ticks()
             self.videos = read_videos(self._container)
         except Exception:
             self._blocks = b""              # drop our own window first; the container releases its views
             self._container.close()
             raise
+
+    def _check_block_ticks(self) -> None:
+        """The older formats (v10, v15) give the ticks of every block, but no total for the record to check them
+        against: compare with the samples that are there, block by block."""
+        for r, rec in enumerate(self.chart.records):
+            for c in range(self.index.n_channels):
+                ticks = samples = 0
+                for b, blk in enumerate(rec.blocks):
+                    ticks += blk.ticks
+                    samples += self.index.get(r, b, c).n_samples
+                    if samples != self.index.tick_to_sample(r, c, ticks):
+                        raise BlocksFormatError(f"record {r + 1} channel {c + 1}: {samples} samples in the first {ticks} "
+                                                f"ticks (blocks 1 to {b + 1})")
 
     # -- lifecycle -----------------------------------------------------------
     def cache_stats(self) -> tuple[int, int]:
@@ -437,7 +452,8 @@ class AdichtFile:
 
     @property
     def parse_mode(self) -> str:
-        """``"sequential"`` when the Map stream followed the known grammar, ``"scan"`` otherwise."""
+        """``"sequential"`` when the Map stream followed the known grammar, ``"legacy"`` for the older formats
+        v10 and v15, which have one of their own (docs/FORMAT.md §3.8), ``"scan"`` otherwise."""
         return self.chart.parse_mode
 
     @property

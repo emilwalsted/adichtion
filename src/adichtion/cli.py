@@ -37,6 +37,15 @@ from . import videoclip
 def _open(path: str) -> AdichtFile:
     try:
         return AdichtFile(path)
+    except AdichtionError as exc:
+        # a file adichtion cannot read: still show what its header says (format version, ...)
+        from .container import header_summary
+        from .macdoc import is_mac_document
+        if not is_mac_document(path):
+            print(f"{path}: cannot be read; what its header says:", file=sys.stderr)
+            for line in header_summary(path):
+                print(f"  {line}", file=sys.stderr)
+        sys.exit(f"error: {exc}")
     except Exception as exc:  # noqa: BLE001 - report and exit
         sys.exit(f"error: {exc}")
 
@@ -151,7 +160,7 @@ def _salvage_report(path: str) -> None:
         except AdichtionError as exc:
             print(f"  readable: nothing: the Map stream cannot be read ({exc})")
             return
-        if chart.parse_mode != "sequential" or not chart.records:
+        if not chart.has_entries or not chart.records:
             print("  readable: unknown: the Map stream holds no block index to locate the samples by")
             return
         try:
@@ -224,10 +233,16 @@ def cmd_check(a: argparse.Namespace) -> None:
     except OSError as exc:
         sys.exit(f"error: {exc}")
     with f:
-        if f.parse_mode != "sequential":
+        if not f.chart.has_entries:
             sys.exit("the Map stream was not parsed by the full grammar; nothing to check against")
+        old = f.parse_mode == "legacy"          # v10 or v15 (docs/FORMAT.md §3.8)
         n = bad = unchecked = damaged = 0
-        if f.kind != "mac":
+        if old:
+            # such a file is read by walking the chain; the Map stream says where every sub-block should be
+            stored = [ch.blocks[b].offset for rec in f.chart.records for b in range(len(rec.blocks)) for ch in rec.channels]
+            if stored != [s.offset for s in f.index.subblocks]:
+                sys.exit("MISMATCH: the block index of the Map stream and the Blocks_0 chain disagree")
+        elif f.kind != "mac":
             try:
                 walk = f.walk_subblocks()
             except AdichtionError as exc:
@@ -269,9 +284,15 @@ def cmd_check(a: argparse.Namespace) -> None:
                     if wrong:
                         bad += 1
                         print(f"record {rec.index + 1} channel {ch + 1} block {b + 1}: decoded {mn:g}..{mx:g}, stored {blk.min:g}..{blk.max:g}")
-        print(f"{n} blocks checked, {bad} mismatches" + (f", {unchecked} blocks without a stored min/max" if unchecked else "")
-              + (f", {damaged} blocks unreadable (the other blocks read)" if damaged else ""))
-        print("VERDICT:", "DAMAGED" if damaged else ("match" if bad == 0 else "MISMATCH"))
+        not_compared = old and unchecked > 0 and n == 0         # v10 stores no min/max
+        if not_compared:
+            print(f"{unchecked} blocks decoded, each where the Map stream says it is. This file (format v{f.format_version}) stores "
+                  "no min/max of its blocks: the samples are compared with nothing"
+                  + (f"; {damaged} blocks unreadable (the other blocks read)" if damaged else ""))
+        else:
+            print(f"{n} blocks checked, {bad} mismatches" + (f", {unchecked} blocks without a stored min/max" if unchecked else "")
+                  + (f", {damaged} blocks unreadable (the other blocks read)" if damaged else ""))
+        print("VERDICT:", "DAMAGED" if damaged else "readable, not compared" if not_compared else ("match" if bad == 0 else "MISMATCH"))
         sys.exit(0 if bad == 0 and damaged == 0 else 1)
 
 
