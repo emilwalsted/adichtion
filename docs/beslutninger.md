@@ -2,6 +2,20 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2027-01-01 — The tests also run on the packages the dmg ships
+
+The test jobs use the versions pip picks on the runner. A trial build showed that the Windows and Ubuntu installers hold
+the same versions, but the dmg does not. briefcase installs for macOS 12 (`min_os_version`), which gives it PySide6
+6.9.3 and OpenCV 4.10.0.84, and that OpenCV sets no upper bound on numpy, so numpy is 2.6.0. The test jobs had 6.12.1,
+4.12.0.88 and 2.2.6. The dmg of 1.2.0 was the same case, with numpy 2.5.5.
+
+- **`tests.yml` has a job for the dmg:** briefcase creates the app, and the suite runs on the app's own packages with
+  Python 3.12. The versions are briefcase's choice, as in a release, so the job follows the app when the requirements,
+  `min_os_version` or PyPI change.
+- **Not chosen: holding numpy in the dmg at the tests' version.** PySide6 and OpenCV would still differ.
+- **Checked on the trial build's app:** the suite passes on its packages, and its exports of synthetic recordings are
+  the same as those of the tested code.
+
 ## 2026-12-31 — The layout of a v10 or v15 channel entry is measured, and v15's min/max are read
 
 The contributor of pull request #3 ran the commit of 2026-12-28 on the three recordings. None was refused, but no channel

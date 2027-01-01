@@ -219,7 +219,8 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   test checks all three agree. Windows MSI unsigned in CI and Certum-signed
   locally afterwards (`scripts/sign-msi-certum.sh`), macOS dmg signed+notarised
   only with the Apple secrets (`docs/SIGNING.md`), Ubuntu 24.04 `.deb` via
-  Docker.
+  Docker. The dmg ships other versions of PySide6, OpenCV and numpy than pip picks
+  (`min_os_version`); the `dmg-packages` job in `tests.yml` runs the suite on them.
 - Package catalogues (`packaging/`, `docs/RELEASING.md` §7): a Homebrew cask, winget
   manifests and a Flatpak manifest for the released version, rewritten after a release
   (and after the MSI is signed) by `python packaging/update.py X.Y.Z --verify --validate`;
