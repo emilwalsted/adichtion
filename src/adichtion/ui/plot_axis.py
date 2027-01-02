@@ -31,8 +31,9 @@ def next_nice(v: float) -> float:
 
 
 class TimedAxisMixin:
-    """``ADICHTION_PERF``: the tick computation and the layout of the labels, apart from the painting
-    (``axis.ticks`` is part of ``axis.draw_specs``, which is part of the repaint ``frame.paint``)."""
+    """``ADICHTION_PERF``: the tick computation and the layout of the labels, apart from the painting, all of it part of the
+    repaint ``frame.paint``.  ``axis.ticks`` is part of ``axis.draw_specs``, except once per move: for the grid lines
+    the plots share (:class:`TimedAxis`)."""
 
     def tickValues(self, minVal, maxVal, size):
         with perf.quiet_span("axis.ticks"):
@@ -110,11 +111,12 @@ class TimedAxis(TimedAxisMixin, pg.AxisItem):
         r0, r1 = self.range
         pen = self.tickPen()
         unit = abs(r1 - r0) * 1e-9 or 1.0       # the ranges of linked plots differ in their last bit
-        key = (round(r0 / unit), round(r1 / unit), width, self.grid, pen.color().rgba())
+        key = (round(r0 / unit), f"{r1 - r0:.9g}", width, self.grid, pen.color().rgba())
         lines = self._shared.get(key)
         if lines is None:
             scale = width / (r1 - r0) if r1 != r0 else 1.0
             length = width + 2.0                # pyqtgraph measures from one pixel beyond each end
+            end = r1 * scale - r0 * scale       # the width but for the rounding, in which a line at the very end must not get lost
             lines = []
             for i, (_spacing, values) in enumerate(self.tickValues(r0, r1, length)):
                 x = np.asarray(values, dtype=float) * scale - r0 * scale        # (in its order: the same rounding)
@@ -122,7 +124,7 @@ class TimedAxis(TimedAxisMixin, pg.AxisItem):
                 color = QColor(pen.color())
                 color.setAlpha(int(255 / (i + 1) * self.grid / 255.0 * min(max(0.05 * length / (len(values) + 1), 0.0), 1.0)))
                 level.setColor(color)
-                lines.append((level, x[(x >= 0.0) & (x <= width)]))
+                lines.append((level, x[(x >= 0.0) & (x <= end)]))
             if len(self._shared) > 8:
                 self._shared.clear()
             self._shared[key] = lines

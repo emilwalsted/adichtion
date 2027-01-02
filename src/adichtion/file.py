@@ -33,7 +33,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -267,8 +267,13 @@ class RecordSummaries:
         self.bounds = np.append(of.bounds[rows], of.samples[r + 1]) - of.samples[r]
         self.have, self.count, self.cell_count, self.n = of.have[rows], of.count[rows], of.cell_count[rows], of.n[rows]
         self.mins, self.maxs = of.mins[rows], of.maxs[rows]
-        cells = of.cells
-        self.cells = None if cells is None else (cells[0][rows], cells[1][rows])
+        self._of, self._rows = of, rows
+
+    @property
+    def cells(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Looked up when they are asked for, after the caller has looked at ``have``: wider ones may have taken their place since."""
+        cells = self._of.cells
+        return None if cells is None else (cells[0][self._rows], cells[1][self._rows])
 
     def spread(self, blocks: np.ndarray, fine: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """``(begin, end, min, max)`` of the buckets (``fine``: the cells, where they are kept) of ``blocks``, in order, where
@@ -719,10 +724,10 @@ class AdichtFile:
     def _no_samples(self, record: int, block: int, channel: int) -> np.ndarray:
         """What a block that the file does not hold decodes to.  Where there should have been one, that is remembered like
         any other: there is nothing to wait for."""
-        data = np.zeros(0, dtype=np.int32)
+        data, held = np.zeros(0, dtype=np.int32), self._held
         self._remember_summary(record, block, channel, data)
-        if self._held is not None and self.index.has_data(channel):
-            self._held.put(record, block, channel, data)
+        if held is not None and self.index.has_data(channel):
+            held.put(record, block, channel, data)
         return data
 
     def _hold(self, held: SampleStore, record: int, block: int, channel: int, data: np.ndarray) -> bool:
@@ -737,7 +742,11 @@ class AdichtFile:
         if store is not None:
             b = int(store.first[record]) + block
             if store.first[record] <= b < store.first[record + 1] and not store.have[b]:
-                store.put(b, data)
+                try:
+                    store.put(b, data)
+                except MemoryError:         # (large counts ask for wider cells)
+                    self.keep(Plan.ON_DEMAND)
+                    store.put(b, data)
 
     # -- the recording in memory --------------------------------------------------------------------------
     def memory_needed(self) -> tuple[int, int]:
@@ -757,13 +766,14 @@ class AdichtFile:
         cache is there whatever the plan).  The call decodes nothing.  What the new plan has no room for is let go at once,
         and what it wants and is not there comes with the next decoding of the block (:meth:`is_kept`)."""
         old, self.plan = self.plan, plan
-        self._held = (self._held or SampleStore(self.index.sample_bounds)) if plan is Plan.EVERYTHING else None
         with self._summaries_lock:
             if plan is Plan.ON_DEMAND:
                 for store in self._summaries.values():
                     store.drop_cells()
             elif old is Plan.ON_DEMAND:     # the summaries on hand have no cells: they are made again
                 self._summaries.clear()
+        # the samples last: a thread that finds the new store puts the summary of the same block where it stays
+        self._held = (self._held or SampleStore(self.index.sample_bounds)) if plan is Plan.EVERYTHING else None
 
     def held(self, record: int, channel: int, first: int, last: int) -> Optional[np.ndarray]:
         """The stored samples ``[first, last)`` of ``channel`` in ``record`` straight from memory (int16 or int32 counts, or
@@ -793,6 +803,13 @@ class AdichtFile:
         store = self._summaries.get(channel)
         if store is not None or not self.has_data(channel):
             return store
+        try:
+            return self._make_summaries(channel)
+        except MemoryError:                 # less room than the system said: without the finer ones, and without the samples
+            self.keep(Plan.ON_DEMAND)
+            return self._make_summaries(channel)
+
+    def _make_summaries(self, channel: int) -> ChannelSummaries:
         with self._summaries_lock:
             store = self._summaries.get(channel)
             if store is None:

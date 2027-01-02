@@ -33,7 +33,7 @@ import time
 
 from .. import perf
 from ..file import AdichtFile
-from ..memory import memory_status
+from ..memory import Plan, memory_status
 from . import lod, theme
 from .columns import PixelGrid
 from .plot_axis import MinPitchAxis, TimedAxis
@@ -302,33 +302,48 @@ class OnePaint(QObject):
         return True
 
 
-def _spare_the_scene(view: pg.PlotWidget) -> None:
+class _SparingPlotWidget(pg.PlotWidget):
     """Less for Qt to go through in every repaint of a plot, with the same pixels: no index of the items' places (there
     is a handful of them, and they all move), no painting of items that never draw, and nothing of the window drawn
-    underneath a viewport that fills its background itself."""
-    view.scene().setItemIndexMethod(QGraphicsScene.NoIndex)
-    item = view.getPlotItem()
-    for it in (item, item.vb, item.vb.childGroup):
-        it.setFlag(QGraphicsItem.ItemHasNoContents, True)
-    viewport = view.viewport()
-    viewport.setAttribute(Qt.WA_OpaquePaintEvent, True)
-    viewport.setAutoFillBackground(False)
+    underneath a viewport that fills its background itself.
+
+    The last only where a point is a whole number of pixels.  At a scale of 125 % the lower edge of a plot can lie inside a
+    row of pixels, which the plot then does not fill and nobody else would paint."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.scene().setItemIndexMethod(QGraphicsScene.NoIndex)
+        item = self.getPlotItem()
+        for it in (item, item.vb, item.vb.childGroup):
+            it.setFlag(QGraphicsItem.ItemHasNoContents, True)
+
+    def event(self, ev) -> bool:
+        if ev.type() in (QEvent.Show, QEvent.DevicePixelRatioChange):
+            whole, viewport = float(self.devicePixelRatioF()).is_integer(), self.viewport()
+            viewport.setAttribute(Qt.WA_OpaquePaintEvent, whole)
+            viewport.setAutoFillBackground(not whole)
+        return super().event(ev)
 
 
-class ChannelPlotWidget(pg.PlotWidget):
+class ChannelPlotWidget(_SparingPlotWidget):
     """A PlotWidget whose sideways wheel (a trackpad swipe, a tilt wheel) pans the time axis.
 
     Two fingers on a trackpad take hold of the picture: it moves as far as they do, and runs on when they let go.  What
     a swipe is, a pan or a zoom, is settled by its first few points and kept to its end, so a swipe that is not quite
     level does not zoom on the way; a zoom stops with the fingers, for one that runs on ends
-    nobody knows where.  A pinch zooms around the fingers.  A wheel mouse has no such phases and steps a tenth of the view
-    per notch.  Over the y-axis every one of them does what pyqtgraph makes of it: the wheel zooms that y-axis."""
+    nobody knows where.  A pinch zooms around the fingers.  Over the y-axis a zoom, by swipe or pinch, is of that axis.
+
+    This is for systems that say where a swipe begins and ends: macOS, and Linux under Wayland.  A wheel mouse has no such
+    phases, nor has a touchpad on Windows or X11: they step, a tenth of the view per notch sideways."""
 
     PAN_PER_NOTCH = 0.1                         # fraction of the view per 120 units of angle delta
     LOCK_PT = 4.0                               # points a swipe covers before it is taken for a pan or a zoom
     MOMENTUM_GAP_MS = 60.0                      # Qt ends the swipe when the fingers lift; movement that begins again this soon is its momentum
     FRAME_BURST_S = 0.5                         # repaints further apart than this are separate bursts, not frames
     SLOW_FRAME_MS = 40.0                        # frames (gaps) at least this long are printed, all are aggregated
+
+    _INPUTS = frozenset((QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.MouseMove, QEvent.Wheel,
+                         QEvent.NativeGesture))
 
     def paintEvent(self, ev):
         self.getPlotItem().getViewBox().catch_up()      # whatever it was that brought the plot into sight
@@ -346,7 +361,7 @@ class ChannelPlotWidget(pg.PlotWidget):
             gap = (t - last) * 1000.0
             perf.event("frame.gap", gap, quiet=gap < self.SLOW_FRAME_MS)
 
-    _gesture: Optional[str] = None              # what the swipe under way is: "pan", "zoom", "axis" (over the y-axis), None until it is settled
+    _gesture: Optional[str] = None              # what the swipe under way is: "pan" or "zoom", None until it is settled
     _swept = (0.0, 0.0)                         # what it has covered until then
     _ended = False
     _running_on = False                         # the fingers have lifted
@@ -369,17 +384,14 @@ class ChannelPlotWidget(pg.PlotWidget):
     def _swipe(self, ev) -> None:
         phase, (dx, dy) = ev.phase(), self._points(ev)
         now = float(ev.timestamp()) or time.perf_counter() * 1000.0
-        if phase == Qt.ScrollBegin:
-            self._running_on = self._ended and now - self._last_ms < self.MOMENTUM_GAP_MS and bool(dx or dy)
+        soon = self._ended and now - self._last_ms < self.MOMENTUM_GAP_MS
+        if phase == Qt.ScrollBegin or (phase == Qt.ScrollUpdate and self._ended and not soon):     # (a begin can get lost)
+            self._running_on = soon and bool(dx or dy)
             if not self._running_on:
-                body = self.getPlotItem().getViewBox().sceneBoundingRect().contains(self.mapToScene(ev.position().toPoint()))
-                self._gesture, self._swept = None if body else "axis", (0.0, 0.0)
+                self._gesture, self._swept = None, (0.0, 0.0)
         elif phase == Qt.ScrollMomentum:
             self._running_on = True
         self._ended, self._last_ms = phase == Qt.ScrollEnd, now
-        if self._gesture == "axis":
-            self._wheel_step(ev)
-            return
         ev.accept()
         if self._gesture is None:
             dx, dy = self._swept = self._swept[0] + dx, self._swept[1] + dy     # (nothing of the first points is lost)
@@ -397,22 +409,30 @@ class ChannelPlotWidget(pg.PlotWidget):
     @staticmethod
     def _points(ev) -> tuple[float, float]:
         """How far the fingers moved, in points.  On macOS the angle delta is twice that, and finer than the pixel delta,
-        which has been rounded; elsewhere it is the pixel delta that is in points."""
-        pixels, angle = ev.pixelDelta(), ev.angleDelta()
-        if sys.platform != "darwin" and not pixels.isNull():
-            return float(pixels.x()), float(pixels.y())
-        return angle.x() / 2.0, angle.y() / 2.0
+        which has been rounded.  Under Wayland it is the pixel delta, and what that was rounded by comes with the next event: it
+        can be 0 while the angle delta, in units of its own, is not."""
+        d, per_point = (ev.angleDelta(), 2.0) if sys.platform == "darwin" else (ev.pixelDelta(), 1.0)
+        return d.x() / per_point, d.y() / per_point
 
     def viewportEvent(self, ev) -> bool:
-        if ev.type() == QEvent.NativeGesture and ev.gestureType() == Qt.ZoomNativeGesture:
-            vb = self.getPlotItem().getViewBox()
-            x0, x1 = vb.viewRange()[0]
-            at = vb.mapSceneToView(self.mapToScene(ev.position().toPoint())).x()
-            with _input_span("pinch"):
-                vb.scaleBy(x=1.0 / max(0.1, 1.0 + ev.value()), center=(min(max(at, x0), x1), 0.0))
+        kind = ev.type()
+        if kind in self._INPUTS:
+            self.getPlotItem().getViewBox().catch_up()          # (it can come before the first paint of a plot scrolled into sight)
+        if kind == QEvent.NativeGesture and ev.gestureType() == Qt.ZoomNativeGesture:
+            self._pinch(self.mapToScene(ev.position().toPoint()), 1.0 / max(0.1, 1.0 + ev.value()))
             ev.accept()
             return True
         return super().viewportEvent(ev)
+
+    def _pinch(self, scene_pos: QPointF, factor: float) -> None:
+        vb = self.getPlotItem().getViewBox()
+        at, (x0, x1), (y0, y1) = vb.mapSceneToView(scene_pos), *vb.viewRange()
+        centre = min(max(at.x(), x0), x1), min(max(at.y(), y0), y1)
+        with _input_span("pinch"):
+            if scene_pos.x() < vb.sceneBoundingRect().left():           # over the y-axis
+                vb.scaleBy(y=factor, center=centre)
+            else:
+                vb.scaleBy(x=factor, center=centre)
 
 
 class MarkersItem(pg.GraphicsObject):
@@ -535,6 +555,8 @@ class CursorItem(pg.GraphicsObject):
 class ChannelPlot(QWidget):
     """One channel: its plot, the overlay labels and the y-zoom buttons."""
 
+    fitClicked = Signal(int)                    # the button A: fit this channel's y-axis
+
     def __init__(self, index: int, title: str, rate_hz: float, units: str, dtype: str,
                  colour, pal: dict, parent=None):
         super().__init__(parent)
@@ -548,7 +570,7 @@ class ChannelPlot(QWidget):
         self._detail_cover: Optional[tuple[float, float]] = None
         self._detail_density = 0.0
         self._column_s = 0.0
-        self._outdated = False                  # a better curve can be had (redo_from_summaries); this one stays until it is there
+        self._outdated = False                  # a better curve can be had (mark_outdated); this one stays until it is there
         self.coarse_key: Optional[tuple[float, float, float]] = None   # (x0, x1, s per pixel) of the coarse picture on screen
         self._label_text = ""
         self._calc_text = ""
@@ -579,7 +601,6 @@ class ChannelPlot(QWidget):
         self.item.setContentsMargins(0, 2, 8, 0)
         if self.is_calculated:
             self.widget.setBackground(pal["bg_calc"])
-        _spare_the_scene(self.widget)
         self.curve = StrokeCurve(pen=_pen(colour, 1.0))
         self.item.addItem(self.curve)
         # the quick picture of the strip of the view that the decoded curve does not reach (see ChannelStack._draw_quick)
@@ -624,7 +645,7 @@ class ChannelPlot(QWidget):
             hb.addWidget(b)
         self.btn_y_in.clicked.connect(lambda: self.zoom_y(0.8))
         self.btn_y_out.clicked.connect(lambda: self.zoom_y(1.25))
-        self.btn_y_auto.clicked.connect(self.auto_y)
+        self.btn_y_auto.clicked.connect(lambda: self.fitClicked.emit(self.index))
         self.vb.sigXRangeChanged.connect(self._count_x_range)
         self.set_value(None)
         self.set_definition(None)                   # (places the overlays)
@@ -754,11 +775,15 @@ class ChannelPlot(QWidget):
             return False
         return self._is_line() or abs(self._detail_density * column_s - 1.0) < 1e-6
 
-    def redo_from_summaries(self) -> bool:
-        """Every block has been summarised: an envelope that had to be made from the block index (points to join, not
-        strokes) is asked for again.  True when this plot shows one."""
-        self._outdated = self._detail_cover is not None and self.level == "envelope" and not self._column_s
-        return self._outdated
+    @property
+    def from_block_index(self) -> bool:
+        """Whether the curve is an envelope that had to be made from the block index (points to join, not strokes) and
+        nothing better is on its way."""
+        return self._detail_cover is not None and self.level == "envelope" and not self._column_s and not self._outdated
+
+    def mark_outdated(self) -> None:
+        """A better curve can be had, and is made with the next pass; this one stays on screen until then."""
+        self._outdated = True
 
     def invalidate(self) -> None:
         self._detail_cover = None
@@ -807,7 +832,7 @@ class ChannelPlot(QWidget):
                 self.set_y_range(*r)
 
 
-class MarkerStrip(pg.PlotWidget):
+class MarkerStrip(_SparingPlotWidget):
     """The thin strip above the channels: block labels and comment flags on the file axis."""
 
     def __init__(self, pal: dict, parent=None):
@@ -819,7 +844,6 @@ class MarkerStrip(pg.PlotWidget):
         item.hideAxis("left")
         item.hideAxis("bottom")
         item.setContentsMargins(theme.PLOT_AXIS_WIDTH, 0, 8, 0)
-        _spare_the_scene(self)
         self.vb.setMouseEnabled(x=False, y=False)
         self.vb.disableAutoRange()
         self.vb.setYRange(0, 1, padding=0)
@@ -978,15 +1002,14 @@ class ChannelStack(QWidget):
         self._axis_width = theme.PLOT_AXIS_WIDTH
         self.one_paint = OnePaint(self, self._curves_from_memory)
         self._turn = 0                          # whose turn it is among the curves made from memory (a place in _visible)
-        self._all_summarised = False            # the background sweep has been through the whole file
         self._drag_anchor: Optional[float] = None
         self._pal = theme.plot_palette()
         self.runner = JobRunner(self)
         self.runner.progress.connect(self._on_progress)
         self.runner.done.connect(self._on_done)
         self.runner.start()
-        # prefetch and warm-up decode in the background on a runner of their own (a long job on `runner` would delay
-        # every render behind it) and only while the user is quiet (`activity`)
+        # prefetch and warm-up decode in the background on a runner of their own (a long job on `runner` would delay every
+        # render behind it), and only while the user is quiet (`activity`), unless the whole recording is being loaded
         self.activity = Activity()
         self.memory = memory_status             # () -> (free, installed) bytes: how much of a recording is kept (the tests set their own)
         self.warmer: Optional[Warmer] = None
@@ -1043,6 +1066,8 @@ class ChannelStack(QWidget):
     # -- file ------------------------------------------------------------------------
     def set_file(self, f: Optional[AdichtFile]) -> None:
         self._stop_warmer()                     # before the caller closes the old file: no block is being decoded from it
+        if self.file is not None and self.file is not f:
+            self.file.keep(Plan.ON_DEMAND)      # its memory goes back before the plan for the new one is made from what is free
         self._render_job = 0                    # a render result of the old file still in the queue is dropped, not drawn on this one
         self._render_live = None
         self._held = {}
@@ -1081,6 +1106,7 @@ class ChannelStack(QWidget):
             p.vb.sigContextMenu.connect(self.contextRequested)
             p.vb.sigYRangeChanged.connect(self._schedule_axis_width)
             p.vb.sigResized.connect(self._on_resized)
+            p.fitClicked.connect(self._on_fit_clicked)
             p.set_axis_width(self._axis_width)
             p.markers.set_positions(self.timeline.boundaries, [m.file_time_s for m in self.timeline.comments])
             with perf.span("stack.global_range", channel=c):
@@ -1099,7 +1125,7 @@ class ChannelStack(QWidget):
     # -- background decoding -----------------------------------------------------------------
     def _start_warmer(self) -> None:
         self.warmer = Warmer(self.file, self.timeline, self.activity, warm=self._warm_enabled, memory=self.memory)
-        self.activity.touch()                   # opening is activity: the sweep starts once the first pictures are done
+        self.activity.touch()                   # opening is activity: a sweep that waits for quiet lets the first pictures be drawn
         self._warm_job = self.warm_runner.submit("warm", self.warmer.run)
 
     def _stop_warmer(self) -> None:
@@ -1124,15 +1150,21 @@ class ChannelStack(QWidget):
     def _on_warm_progress(self, job_id: int, kind: str, payload) -> None:
         if kind != "warm" or job_id != self._warm_job or self.warmer is None or not self._warm_enabled:
             return                              # a late report of the file before (its job id is not the current one)
-        done, total = payload
-        if done >= total:
-            self.warmProgress.emit(0, 0)
-            if total and not self._all_summarised:      # ((0, 0) is a sweep that gave up)
-                self._all_summarised = True
-                if any([p.redo_from_summaries() for p in self.plots]):
-                    self._schedule_render()
-        else:
-            self.warmProgress.emit(int(done), int(total))
+        done, total = payload                   # ((0, 0) from a sweep that gave up)
+        self.warmProgress.emit(*((0, 0) if done >= total else (int(done), int(total))))
+        self._redo_from_summaries()
+
+    def _redo_from_summaries(self) -> None:
+        """A curve that had to be made from the block index is made again as soon as the blocks in the view have been
+        summarised: asked with every report of the background, and when such a curve comes from the worker after them."""
+        if self.timeline is None or not self._visible:
+            return
+        grid = self._grid().over(*self.view_range())
+        again = [p for p in self.plots if p.from_block_index and lod.at_hand(self.file, self.timeline, p.index, grid)]
+        for p in again:                         # (also those that are switched off: they come back as they were)
+            p.mark_outdated()
+        if again:
+            self._schedule_render()
 
     def _request_prefetch(self, channel: int, a: float, b: float, x0: float, x1: float) -> None:
         """A detail pass just decoded ``[a, b]`` for ``channel``: the blocks half a screen width beyond each side
@@ -1144,7 +1176,6 @@ class ChannelStack(QWidget):
         w.request_prefetch(channel, (max(0.0, a - reach), a), (b, min(tl.duration_s, b + reach)))
 
     def _clear_plots(self) -> None:
-        self._all_summarised = False
         self._timer.stop()
         self._axis_timer.stop()
         self._coarse_ms = 0.0
@@ -1170,7 +1201,7 @@ class ChannelStack(QWidget):
 
     def set_visible_channels(self, channels, equalize: bool = True) -> None:
         wanted = [c for c in range(len(self.plots)) if c in set(channels)]
-        self._catch_up()                        # (one of them may become the one the others follow)
+        view = self.view_range() if self._visible else None
         for p in self.plots:
             if p.parent() is not None and p.index not in wanted:
                 p.setParent(None)
@@ -1210,6 +1241,8 @@ class ChannelStack(QWidget):
         if master is not None:
             self.strip.vb.setXLink(master.vb)
             self._apply_limits()
+            if view is not None:                # a plot that was switched off, or out of sight, is where the view was then, and may be the one
+                self.set_range(*view)           # the others follow now
         if equalize:
             self.equalize()
         self._schedule_axis_width()
@@ -1362,6 +1395,10 @@ class ChannelStack(QWidget):
         self._complete()
         for c in self._visible:
             self.plots[c].auto_y()
+
+    def _on_fit_clicked(self, channel: int) -> None:
+        self._complete()                        # a move that is not on screen yet counts: fit to the curve of where the view is
+        self.plots[channel].auto_y()
 
     @property
     def drag_selects(self) -> bool:
@@ -1830,6 +1867,8 @@ class ChannelStack(QWidget):
             if (self._auto_zoom and fit and c in self._visible) or c in self._y_unset:
                 self._y_unset.discard(c)
                 p.auto_y()                          # the decoded curve replaces the coarse one: fit to that
+        if p.from_block_index:                      # (the blocks may have been summarised while it was on its way)
+            self._redo_from_summaries()
         if payload.used:                            # it needed decoded samples: the blocks next to them are worth having ready
             self._request_prefetch(c, a, b, x0, x1)
 

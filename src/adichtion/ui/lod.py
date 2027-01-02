@@ -1,13 +1,16 @@
-"""Level-of-detail curves for the channel plots (Qt-free, runs in the worker thread).
+"""Level-of-detail curves for the channel plots (Qt-free).
 
-A curve on the file axis is built per block overlapped by the requested range:
-when the range holds fewer samples than about twice the pixel budget, the
-samples themselves are used; otherwise a min/max envelope with one bucket pair
-per pixel, taken from the block index, from the min/max summaries that decoding leaves
-behind (``Record.summary_overview``), or from the decoded samples, in that order of preference.  ``coarse=True`` takes the envelope from the file's block index
-wherever the range holds whole blocks (no decoding), and from the summaries of the blocks decoded
-before where a bucket is narrower than a block (``Record.quick_overview``), which is what the plots
-show first while the worker decodes the real thing.
+:func:`detail_for_range` makes the curve a plot shows: a stroke in every column of device pixels, over what the line
+through the samples covers there (``columns.py``).  It is worked out from the samples or, where eight or more of their cells
+go into a column, from the min/max summaries that decoding a block leaves behind.  Zoomed in so far that a column holds a
+fraction of a sample, the curve is that line itself.  :func:`at_hand` says whether all of it is in memory.  If so the GUI
+thread makes the curve, in the picture of the move itself; if not, a worker thread does, and decodes what is missing.
+
+:func:`curve_for_range` gives points to join: a min/max pair per bucket, from the file's block index, the summaries or the
+samples, or the samples themselves where they are few.  With ``coarse=True`` it takes the block index wherever the range holds
+whole blocks, and the summaries of the blocks decoded before where a bucket is narrower than a block
+(``Record.quick_overview``): the quick picture that fills in until the curve is there.  The worker uses it too, for
+a view so wide that the block index has to do until every block has been summarised.
 """
 from __future__ import annotations
 
@@ -342,11 +345,11 @@ def detail_for_range(f: AdichtFile, timeline: Timeline, channel: int, grid: Pixe
     envelope of :func:`curve_for_range`, for a view so wide, or of so many records, that the block index has to do until
     every block has been summarised, and for a close one of hundreds of records."""
     w, (r0, r1) = grid.column_s, _records_within(timeline, grid)
-    rate, block_s = _rate_and_block(f, timeline, channel)
+    rate, block_s, widest = _rate_and_widths(f, timeline, channel)
     many = r1 - r0 > STROKE_RECORDS
     if w * rate <= LINE_SAMPLES_PER_COLUMN:
         return *_joined(f, timeline, channel, grid, stale), 0.0
-    per_block = _pieces_per_block(f, w, block_s)
+    per_block = _pieces_per_block(f, w, widest)
     if per_block:
         missing = _not_summarised(f, timeline, channel, grid)
         if len(missing) and (many or w >= block_s / 4):
@@ -368,9 +371,9 @@ def at_hand(f: AdichtFile, timeline: Timeline, channel: int, grid: PixelGrid) ->
     fraction of a millisecond, and the plots need not wait for the worker.  Nothing is decoded to find out."""
     if not f.has_data(channel):
         return False
-    rate, block_s = _rate_and_block(f, timeline, channel)
+    rate, _block_s, widest = _rate_and_widths(f, timeline, channel)
     line = grid.column_s * rate <= LINE_SAMPLES_PER_COLUMN
-    if not line and _pieces_per_block(f, grid.column_s, block_s):
+    if not line and _pieces_per_block(f, grid.column_s, widest):
         return f.summarised_blocks(channel) > 0 and not len(_not_summarised(f, timeline, channel, grid))
     r0, r1 = _records_within(timeline, grid)
     if r1 - r0 > STROKE_RECORDS or not f.held_blocks(channel):
@@ -399,22 +402,25 @@ def _rates(f: AdichtFile, timeline: Timeline, channel: int) -> np.ndarray:
                                                                     for rec in f.records]))
 
 
-def _rate_and_block(f: AdichtFile, timeline: Timeline, channel: int) -> tuple[float, float]:
-    """The channel's highest sample rate (Hz), and how long the longest of its storage blocks is (s)."""
+def _rate_and_widths(f: AdichtFile, timeline: Timeline, channel: int) -> tuple[float, float, dict[int, float]]:
+    """The channel's highest sample rate (Hz), how long the longest of its storage blocks is (s), and how long the longest
+    piece of each of the two min/max summaries is (s), by the number of pieces a block is divided into.  A block of fewer
+    samples than that, as a slowly sampled channel has, is divided into its samples and no further."""
     def work_out():
         rates, store = _rates(f, timeline, channel), f.summaries(channel)
         if store is None or not rates.any():
-            return 1.0, 1.0
-        of = np.repeat(np.arange(len(rates)), np.diff(store.first))
-        return float(rates.max()), float((np.diff(store.bounds) / rates[of]).max())
-    return timeline.per_channel("rate and block", channel, work_out)
+            return 1.0, 1.0, {SUMMARY_BUCKETS: 1.0, SUMMARY_CELLS: 1.0}
+        samples, rate = np.diff(store.bounds), rates[np.repeat(np.arange(len(rates)), np.diff(store.first))]       # of each block
+        return float(rates.max()), float((samples / rate).max()), {n: float((np.maximum(samples / n, 1.0) / rate).max())
+                                                                   for n in (SUMMARY_BUCKETS, SUMMARY_CELLS)}
+    return timeline.per_channel("rate and widths", channel, work_out)
 
 
-def _pieces_per_block(f: AdichtFile, column_s: float, block_s: float) -> int:
+def _pieces_per_block(f: AdichtFile, column_s: float, widest: dict[int, float]) -> int:
     """Which of a block's two min/max summaries the strokes of columns ``column_s`` wide are made from: the one with the
     widest pieces that are narrow enough, by the number of its pieces.  0: neither, it takes the samples."""
     for per_block in (SUMMARY_BUCKETS, SUMMARY_CELLS):
-        if column_s * per_block >= CELLS_PER_COLUMN * block_s:
+        if column_s >= CELLS_PER_COLUMN * widest[per_block]:
             return per_block if per_block == SUMMARY_BUCKETS or f.plan is not Plan.ON_DEMAND else 0
     return 0
 
@@ -435,6 +441,7 @@ def _blocks_within(f: AdichtFile, timeline: Timeline, channel: int, grid: PixelG
         return slice(0, 0)
     a, b = grid.span
     first, last = store.samples[r0] + (a - timeline.starts[r0]) * rates[r0], store.samples[r1 - 1] + (b - timeline.starts[r1 - 1]) * rates[r1 - 1]
+    first = min(first, store.samples[r0 + 1])                   # (a slow channel's samples can end before the record does)
     i = max(int(store.first[r0]), int(store.bounds.searchsorted(first, side="right")) - 1)
     return slice(i, max(i, min(int(store.first[r1]), int(store.bounds.searchsorted(last)))))
 
@@ -456,13 +463,15 @@ def _from_summaries(f: AdichtFile, timeline: Timeline, channel: int, grid: Pixel
     if store is None:
         return columns.NOTHING
     fine = per_block == SUMMARY_CELLS
-    pieces = store.cells if fine else (store.mins, store.maxs)
-    if pieces is None or not store.have[_blocks_within(f, timeline, channel, grid)].all():
+    if not store.have[_blocks_within(f, timeline, channel, grid)].all():
+        return None
+    pieces = store.cells if fine else (store.mins, store.maxs)  # (in this order: another thread may put wider cells in their place)
+    if pieces is None:
         return None
     r0, r1 = _records_within(timeline, grid)
     strokes = columns.from_cells(store, r0, r1, timeline.starts[r0:r1] - grid.phase, _rates(f, timeline, channel)[r0:r1], pieces,
                                  store.cell_count if fine else store.count, grid)
-    return columns.joined_up(columns.converted(strokes, partial(_convert, f, timeline, channel, strokes[3])))
+    return columns.converted(strokes, partial(_convert, f, timeline, channel, strokes[3]))
 
 
 def _convert(f: AdichtFile, timeline: Timeline, channel: int, record: np.ndarray, stored: np.ndarray) -> np.ndarray:

@@ -59,16 +59,47 @@ def test_the_cursor_changes_the_numbers_in_the_rows_that_are_there(qapp, window,
     assert panel.table.rowCount() == 0 and panel.where.text().startswith("Click a channel")
 
 
-def test_every_number_fits_its_column(qapp, window, synthetic):
-    window.open_file_sync(synthetic["path"])
-    panel = window.data
-    window.stack.set_cursor(12.0)
-    pump(qapp, 0.1)
+def _widths(panel):
+    return [panel.table.columnWidth(c) for c in range(panel.table.columnCount())]
+
+
+def _fits(panel):
     fm = panel.table.fontMetrics()
-    for c in (0, 1):
-        widest = max(fm.horizontalAdvance(r[c]) for r in _cells(panel))
-        assert panel.table.columnWidth(c) >= widest + 6
-    assert panel.table.columnWidth(1) >= fm.horizontalAdvance("-8.8888e-08") + 6
+    return all(w >= max(fm.horizontalAdvance(r[c]) for r in _cells(panel)) + 6 for c, w in enumerate(_widths(panel)))
+
+
+def test_every_number_fits_its_column(qapp, window, synthetic):
+    """With room for the longest number there is, and no more than the numbers shown need where there is little room."""
+    window.open_file_sync(synthetic["path"])
+    panel, st, table = window.data, window.stack, window.data.table
+    longest = table.fontMetrics().horizontalAdvance("-8.8888e-08") + 6
+
+    def interval():
+        st.set_selection(12.0, 14.0)
+        assert wait_until(qapp, lambda: all(r[1] != "…" for r in _cells(panel)), timeout=20)
+        pump(qapp, 0.05)
+        assert _fits(panel)
+        return _widths(panel)
+
+    table.setFixedWidth(900)
+    st.set_cursor(12.0)
+    pump(qapp, 0.1)
+    assert _fits(panel) and table.columnWidth(1) >= longest
+    roomy = interval()
+    assert min(roomy[1:4]) >= longest
+    units = table.sizeHintForColumn(4)
+    table.setFixedWidth(sum(panel._needs) + 2 * table.frameWidth() + 9)         # beside a video, in a window that is not large
+    pump(qapp, 0.1)
+    small = _widths(panel)
+    assert _fits(panel) and max(small[1:4]) < min(roomy[1:4]) and small[0] == roomy[0]
+    assert sum(small[:4]) + units <= table.viewport().width()                   # the units are in sight
+    panel.set_stats(panel._rows[1], {"min": -1.2345e-08, "max": 1.0, "mean": 0.5})
+    wide = _widths(panel)
+    assert wide[1] >= longest and wide[1] > small[1] and _fits(panel)           # a longer number gets the room it needs
+    panel.set_stats(panel._rows[1], {"min": 1.0, "max": 1.0, "mean": 0.5})
+    assert _widths(panel) == wide                                               # and a shorter one does not take it away
+    st.set_cursor(12.0)
+    assert interval() == small                                                  # anew: as wide as the numbers are now
 
 
 @pytest.fixture
@@ -108,6 +139,18 @@ def test_a_quiet_label_asks_for_room_when_it_needs_more_and_only_then(qapp, host
     w.resize(600, 200)                                          # wider: fewer lines
     pump(qapp, 0.1)
     assert wrapped.height() < tall
+
+
+def test_a_quiet_label_tells_a_screen_reader_its_text(qapp, host):
+    from PySide6.QtGui import QAccessible
+    w, lay = host
+    a = QuietLabel("Cursor: Block 1")
+    lay.addWidget(a)
+    w.show()
+    for text in ("Cursor: Block 2", ""):
+        a.setText(text)
+        said = QAccessible.queryAccessibleInterface(a)
+        assert a.accessibleName() == text and (said is None or said.text(QAccessible.Name) == text)
 
 
 def test_a_quiet_label_looks_like_any_other(qapp, host):

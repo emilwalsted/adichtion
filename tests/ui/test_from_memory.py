@@ -15,6 +15,7 @@ from adichtion.memory import Plan
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui import channel_stack, lod
 from adichtion.ui.timeline import Timeline
+from helpers import loaded as is_loaded
 from helpers import pump, wait_until
 
 RATE = 1000
@@ -56,7 +57,7 @@ def _open(qapp, window, path, plan=Plan.EVERYTHING, loaded=True):
     st = window.stack
     st.warmer.idle_s = 0.0
     if loaded:
-        assert wait_until(qapp, lambda: st._all_summarised and not st._timer.isActive(), timeout=30)
+        assert wait_until(qapp, lambda: is_loaded(st), timeout=30)
         assert st.file.plan is plan
         st.warmer.prefetch_idle_s = 1e9
         pump(qapp, 0.1)
@@ -121,7 +122,7 @@ def test_it_is_loaded_while_the_user_moves_the_view(qapp, window, doc):
         pump(qapp, 0.005)
     assert f.plan is Plan.EVERYTHING and [f.held_blocks(c) for c in range(3)] == [sum(BLOCKS)] * 3
     assert f._cache.nbytes == 0
-    assert wait_until(qapp, lambda: st._all_summarised and window.warm_label.text() == "", timeout=5)
+    assert wait_until(qapp, lambda: is_loaded(st) and window.warm_label.text() == "", timeout=5)
 
 
 MOVES = {
@@ -261,6 +262,54 @@ def test_with_room_for_the_overviews_alone_the_wide_views_are_made_at_once(qapp,
     assert jobs.asked and st.file.plan is Plan.OVERVIEWS
 
 
+def test_the_button_a_fits_the_curve_of_the_present_view(qapp, window, doc):
+    """Pressed before the picture of a move has been drawn (a busy computer), too."""
+    st, _ = _open(qapp, window, doc)
+    p = st.plots[0]
+    fitted = []
+    for wait in (True, False):
+        st.set_range(100.0, 101.0)
+        pump(qapp, 0.2)
+        p.btn_y_auto.click()
+        st.zoom_reset()
+        if wait:
+            pump(qapp, 0.2)
+        p.btn_y_auto.click()
+        fitted.append(tuple(p.vb.viewRange()[1]))
+    lo, hi = p.visible_y_range()
+    assert fitted[0] == fitted[1] and fitted[0][0] < lo < hi < fitted[0][1]
+
+
+def test_curves_from_the_block_index_are_made_again_when_it_is_loaded(qapp, window, doc, monkeypatch):
+    """The whole recording is shown while it is loaded, in the coarse curve of the index at first; a plot that is switched off
+    meanwhile is no different when it comes back."""
+    monkeypatch.setattr(lod, "STROKE_RECORDS", 1)       # (as if the two records were hundreds)
+    monkeypatch.setattr(channel_stack.Warmer, "run", lambda self, stale, report: None)      # (the test decodes the blocks)
+    st, _ = _open(qapp, window, doc, loaded=False)
+    f = st.file
+    assert wait_until(qapp, lambda: not st._timer.isActive() and all(p.from_block_index for p in st.plots), timeout=20)
+    f.keep(Plan.EVERYTHING)
+    marked, asked = [], []
+    real, schedule = channel_stack.ChannelPlot.mark_outdated, st._schedule_render
+    monkeypatch.setattr(channel_stack.ChannelPlot, "mark_outdated", lambda p: marked.append(p.index) or real(p))
+    st.set_visible_channels([0, 1])
+    assert wait_until(qapp, lambda: not st._timer.isActive(), timeout=20)
+    monkeypatch.setattr(st, "_schedule_render", lambda: asked.append(1) or schedule())
+    for c in range(3):
+        for r, blocks in enumerate(BLOCKS):
+            for b in range(blocks):
+                f.decode_block(r, b, c, cache=False)
+        for _ in range(3):                              # the background says how far it has come
+            st._on_warm_progress(st._warm_job, "warm", (f.kept_blocks(), sum(BLOCKS) * 3))
+        assert marked == list(range(c + 1)) and len(asked) == c + 1         # each once, and no pass for nothing
+    st.set_visible_channels(range(3))
+    assert wait_until(qapp, lambda: not st._timer.isActive() and all(p._column_s for p in st.plots), timeout=20)
+    monkeypatch.setattr(lod, "STROKE_RECORDS", 200)
+    for c in range(3):
+        x, y, *_ = _decoded_afresh(doc, st, c)
+        assert np.array_equal(st.plots[c]._curve_x, x, equal_nan=True) and np.array_equal(st.plots[c]._curve_y, y, equal_nan=True)
+
+
 def test_memory_running_short_gives_the_samples_back_and_the_view_goes_on(qapp, window, doc, monkeypatch):
     from adichtion.ui import warmup
     monkeypatch.setattr(warmup, "MEMORY_LOOK_S", 0.05)
@@ -291,8 +340,11 @@ def test_the_memory_is_given_back_with_the_file_and_when_the_indexing_is_switche
     assert wait_until(qapp, lambda: st.file.plan is Plan.OVERVIEWS and first() is None, timeout=10)
     window.act_warmup.setChecked(True)              # on again: loaded again
     assert wait_until(qapp, lambda: st.file.held_blocks(0) == sum(BLOCKS) and st.warmer.progress()[0] == sum(BLOCKS) * 3, timeout=30)
-    old = [weakref.ref(st.file._held), weakref.ref(st.file.summaries(0))]
+    old, asked = [weakref.ref(st.file._held), weakref.ref(st.file.summaries(0))], []
+    was = st.memory
+    st.memory = lambda: asked.append(old[0]()) or was()
     window.open_file_sync(synthetic["path"])
+    assert wait_until(qapp, lambda: asked, timeout=10) and asked[0] is None     # before the plan for the new one is made
     pump(qapp, 0.1)
     gc.collect()
     assert [r() for r in old] == [None, None]

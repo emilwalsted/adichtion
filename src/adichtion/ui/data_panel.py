@@ -5,8 +5,7 @@ import math
 
 from typing import Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontMetrics
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from ..file import AdichtFile
@@ -26,7 +25,8 @@ WIDEST_NUMBER = "-8.8888e-08"
 
 class DataPanel(QWidget):
     """A table with a row per channel.  The cursor and an interval being dragged change only the numbers in it: headers,
-    names, units and the width of the columns are made when what the table shows becomes something else."""
+    names and units are made when what the table shows becomes something else, and a column only gets wider, when a number
+    needs it (a header that follows its contents measures every cell with every number)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -46,9 +46,12 @@ class DataPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.NoSelection)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.viewport().installEventFilter(self)
         lay.addWidget(self.table, 1)
         self._mode = "none"
         self._laid_out = ""                     # the mode the rows were made for
+        self._needs: list[int] = []             # how wide each column has to be for what it has shown since then
+        self._around = 0                        # what a cell has on the sides of its text
         self._set_headers(["Channel", "Value"])
 
     def _set_headers(self, headers: list[str]) -> None:
@@ -121,17 +124,41 @@ class DataPanel(QWidget):
         self.table.setRowCount(len(self._rows))
         for row, c in enumerate(self._rows):
             self._set(row, [self._channel_name(c)] + [""] * (len(headers) - 2) + [self._units[c]])
-        hh, number = self.table.horizontalHeader(), QFontMetrics(self.table.font()).horizontalAdvance(WIDEST_NUMBER) + 22
-        names = max(self.table.sizeHintForColumn(0) + 8, hh.sectionSizeHint(0))
-        for i in range(len(headers) - 1):       # no more following the contents, which would measure every cell with every number
-            hh.setSectionResizeMode(i, QHeaderView.Interactive)
-            self.table.setColumnWidth(i, number if i else names)
+        hh, names = self.table.horizontalHeader(), [self._wide(self._channel_name(c)) for c in self._rows]
+        self._around = max(0, self.table.sizeHintForColumn(0) - max(names, default=0))
+        self._needs = [max(hh.minimumSectionSize(), hh.sectionSizeHint(i), self.table.sizeHintForColumn(i)) for i in range(len(headers))]
+        for i in range(len(headers) - 1):
+            hh.setSectionResizeMode(i, QHeaderView.Fixed)
+        self._fit_columns()
+
+    def _wide(self, text: str) -> int:
+        return self.table.fontMetrics().horizontalAdvance(text)
+
+    def _fit_columns(self) -> None:
+        """The columns as wide as they have to be, and those of the numbers wider, for the numbers to come, where there is
+        room for it beside the others."""
+        numbers = range(1, len(self._needs) - 1)
+        if not numbers or self._mode != self._laid_out:
+            return
+        spare = max(0, self.table.viewport().width() - sum(self._needs)) // len(numbers)
+        widest = self._wide(WIDEST_NUMBER) + self._around
+        for i, needs in enumerate(self._needs[:-1]):
+            self.table.setColumnWidth(i, max(needs, min(widest, needs + spare)) if i in numbers else needs)
+
+    def eventFilter(self, obj, ev) -> bool:
+        if ev.type() == QEvent.Resize:
+            self._fit_columns()
+        return super().eventFilter(obj, ev)
 
     def _show(self, row: int, numbers: list[str]) -> None:
+        before = list(self._needs)
         for col, s in enumerate(numbers, start=1):
             it = self.table.item(row, col)
             if it.text() != s:
                 it.setText(s)
+                self._needs[col] = max(self._needs[col], self._wide(s) + self._around)
+        if self._needs != before:
+            self._fit_columns()
 
     def _set(self, row: int, values: list[str]) -> None:
         for col, val in enumerate(values):

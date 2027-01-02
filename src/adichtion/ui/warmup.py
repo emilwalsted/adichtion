@@ -18,6 +18,9 @@ are not cached (``cache=False``), so a file bigger than the cache does not push 
 The memory is looked at again every ``MEMORY_LOOK_S``.  When it has become short the recording gives back its samples, and the
 next time the fine summaries too; it does not take them again before the file is opened again or the sweep is switched on anew.
 
+A block that cannot be decoded (a damaged file) is passed over and not tried again.  When ``MAX_FAILURES`` in a row fail the
+decoding is given up, and only the memory is still looked after.
+
 Everything stops at once when the job is stale (a new file, closing) or the warmer is cancelled.
 """
 from __future__ import annotations
@@ -46,7 +49,7 @@ PREFETCH_MAX_BLOCKS = 32        # per side and channel
 PROGRESS_INTERVAL_S = 0.25
 MEMORY_LOOK_S = 2.0             # how often to look at the memory that is free ...
 LOADING_LOOK_S = 0.25           # ... and how often while the recording is being loaded
-MAX_FAILURES = 5                # a file that keeps failing to decode is left alone
+MAX_FAILURES = 200              # so many blocks in a row that cannot be decoded: more than damage, the file is gone or has been cut short
 POLL_S = 0.02                   # how often a waiting job looks at the activity and at stale()
 IDLE_POLL_S = 0.25              # how often an idle job looks for new work
 
@@ -87,12 +90,25 @@ class ChannelBlocks:
 def channel_blocks(f: AdichtFile, tl: Timeline, channel: int) -> ChannelBlocks:
     tab = f.block_table(channel)
     rec = tab.record
-    idx = np.arange(len(rec), dtype=np.int64)
-    block = idx - tab.first[rec] if len(rec) else idx
-    rate = tl.rates[rec] if len(rec) else np.zeros(0)
-    start = tl.starts[rec] + tab.tick0 / rate if len(rec) else np.zeros(0)
-    stop = tl.starts[rec] + tab.tick1 / rate if len(rec) else np.zeros(0)
-    return ChannelBlocks(rec, block, start, stop)
+    if not len(rec):
+        return _counted_blocks(f, tl, channel)
+    rate = tl.rates[rec]
+    return ChannelBlocks(rec, np.arange(len(rec), dtype=np.int64) - tab.first[rec], tl.starts[rec] + tab.tick0 / rate, tl.starts[rec] + tab.tick1 / rate)
+
+
+def _counted_blocks(f: AdichtFile, tl: Timeline, channel: int) -> ChannelBlocks:
+    """The same for a document that has no table of its blocks (one whose Map stream can only be scanned): from the number of
+    samples in each of them."""
+    none = np.zeros(0, dtype=np.int64)
+    record, block, start, stop = [none], [none], [np.zeros(0)], [np.zeros(0)]
+    for r, rec in enumerate(f.records):
+        if rec.has_data(channel):
+            at = tl.starts[r] + f.index.sample_bounds(r, channel) / rec.sample_rate_hz(channel)
+            record.append(np.full(len(at) - 1, r, dtype=np.int64))
+            block.append(np.arange(len(at) - 1, dtype=np.int64))
+            start.append(at[:-1])
+            stop.append(at[1:])
+    return ChannelBlocks(*map(np.concatenate, (record, block, start, stop)))
 
 
 class Warmer:
@@ -116,7 +132,8 @@ class Warmer:
         self._step = threading.Lock()                 # held while one block is decoded
         self._wake = threading.Event()
         self._cancelled = False
-        self._failures = 0
+        self._failures = 0                            # blocks in a row that could not be decoded
+        self._bad: set[tuple[int, int, int]] = set()  # (channel, record, block) of all of them
         self._owed_s = 0.0                            # pauses not taken yet
         self._planned_for: Optional[bool] = None      # whether the sweep was on when the plan was made
         self._look_at = 0.0                           # when to look at the memory again (monotonic)
@@ -168,64 +185,81 @@ class Warmer:
     # -- progress ------------------------------------------------------------------------------------------
     def progress(self) -> tuple[int, int]:
         """``(blocks that are kept as the plan says, blocks of every channel with data)``: the truth, whoever decoded them,
-        and without a walk over them (the file counts as it goes)."""
+        and without a walk over them (the file counts as it goes).  Those that cannot be decoded are counted as done."""
         if self._total is None:
             self._total = sum(len(self._blocks(c)) for c in self.channels)
-        return min(self.f.kept_blocks(), self._total), self._total
+        return min(self.f.kept_blocks() + len(self._bad), self._total), self._total
+
+    @property
+    def given_up(self) -> bool:
+        return self._failures >= MAX_FAILURES
+
+    @property
+    def finished(self) -> bool:
+        """Whether the sweep is done with the file: it has been through it, or has given up."""
+        return self._finished or self.given_up
 
     # -- the job (worker thread) --------------------------------------------------------------------------
     def run(self, stale, report=None) -> int:
         """Decode until stale or cancelled; returns the number of blocks decoded.  Posts ``(done, total)`` through
-        ``report`` now and then while warming (and once more when the sweep is complete)."""
-        last_report = 0.0
+        ``report`` now and then while warming, and once more when the sweep is complete; ``(0, 0)`` when it is given up."""
+        last_report, told = 0.0, False
         while not self._stopped(stale):
             self._mind_memory()
-            loading = self._warm and self.f.plan is Plan.EVERYTHING     # it goes on while the user moves the view
-            if self._has_prefetch():
-                if not loading and self._wait_quiet(stale, self.prefetch_idle_s) is False:
+            if self.given_up:
+                if report is not None and not told:
+                    report((0, 0))                    # the status bar must not keep the last percentage
+                told = True
+                self._rest()
+                continue
+            told, prefetch = False, self._has_prefetch()
+            if not prefetch and (self._complete or not self._warm):
+                self._rest()
+                if self._complete and not self._finished:
+                    with self._lock:
+                        self._complete = not self._order_dirty      # the user went somewhere else: sweep again from there
+                continue
+            if not (self._warm and self.f.plan is Plan.EVERYTHING):     # (that goes on while the user moves the view)
+                # before looking for the next block: re-ordering the sweep is work as well
+                quiet = (self._wait_quiet(stale, self.prefetch_idle_s) if prefetch else
+                         self._wait_quiet(stale, self.idle_s, lambda: self._has_prefetch() or not self._warm))
+                if quiet is False:
                     break
+                if quiet is None:
+                    continue
+            if prefetch:
                 item = self._pop_prefetch()
                 if item is not None:
                     self._decode(*item, cache=True, kind="prefetch")
                 continue
-            if self._warm and not self._complete:
-                quiet = loading or self._wait_quiet(stale, self.idle_s, self._has_prefetch)     # before looking for the next block
-                if quiet is False:                                     # too: re-ordering the sweep is work as well
-                    break
-                if quiet is None:
-                    continue                                       # a prefetch request came in: it goes first
-                item = self._next_warm()
-                if item is None:
-                    self._complete = True
-                    done, total = self.progress()
-                    self._finished = done >= total        # nothing left to sweep: a later move needs no second look
-                    if report is not None:
-                        report((done, total))
-                    continue
-                self._decode(*item, cache=False, kind="warm")
-                now = time.monotonic()
-                if report is not None and now - last_report >= PROGRESS_INTERVAL_S:
-                    last_report = now
-                    report(self.progress())
+            item = self._next_warm()
+            if item is None:
+                self._complete = True
+                done, total = self.progress()
+                self._finished = done >= total        # nothing left to sweep: a later move needs no second look
+                if report is not None:
+                    report((done, total))
                 continue
-            self._wake.wait(IDLE_POLL_S)
-            self._wake.clear()
-            if self._complete and not self._finished:
-                with self._lock:
-                    self._complete = not self._order_dirty      # the user went somewhere else: sweep again from there
-        if report is not None and self._failures >= MAX_FAILURES:
-            report((0, 0))                        # the sweep gave up: the status bar must not keep the last percentage
+            self._decode(*item, cache=False, kind="warm")
+            now = time.monotonic()
+            if report is not None and now - last_report >= PROGRESS_INTERVAL_S:
+                last_report = now
+                report(self.progress())
         return self.decoded
 
-    def _mind_memory(self) -> None:
+    def _rest(self) -> None:
+        self._wake.wait(IDLE_POLL_S)
+        self._wake.clear()
+
+    def _mind_memory(self) -> bool:
         """Make the plan, when the job begins and when the sweep is switched on or off, and give memory back, one step at a
-        time, when it has become short."""
+        time, when it has become short.  True when the plan is another one than before."""
         now = time.monotonic()
         if self._planned_for is self._warm and (now < self._look_at or self.f.plan is Plan.ON_DEMAND):
-            return
+            return False
         with self._step:                                    # (the file may be closed once the job has been cancelled)
             if self._cancelled:
-                return
+                return False
             free, installed = self.memory()
             if self._planned_for is not self._warm:
                 samples, overviews = self.f.memory_needed()
@@ -234,6 +268,8 @@ class Warmer:
                     plan = Plan.OVERVIEWS
                 self._planned_for = self._warm
                 self._order, self._complete, self._finished = None, False, False      # from the beginning: what is kept has changed
+                self._failures = 0
+                self._bad.clear()
                 perf.event("memory.plan", everything=int(plan is Plan.EVERYTHING), overviews=int(plan is Plan.OVERVIEWS),
                            samples_mb=samples / 1e6, overviews_mb=overviews / 1e6, free_mb=(free or 0) / 1e6)
             elif short_of_memory(free, installed):
@@ -241,18 +277,21 @@ class Warmer:
                 perf.event("memory.given_back", free_mb=(free or 0) / 1e6)
             else:
                 plan = self.f.plan
-            if plan is not self.f.plan:
+            another = plan is not self.f.plan
+            if another:
                 self.f.keep(plan)
-        self._look_at = now + (MEMORY_LOOK_S if self._complete else LOADING_LOOK_S)
+        self._look_at = now + (LOADING_LOOK_S if self._warm and not self._complete and not self.given_up else MEMORY_LOOK_S)
+        return another
 
     def _stopped(self, stale) -> bool:
-        return self._cancelled or self._failures >= MAX_FAILURES or bool(stale())
+        return self._cancelled or bool(stale())
 
     def _wait_quiet(self, stale, idle_s: float, interrupt: Optional[Callable[[], bool]] = None) -> Optional[bool]:
         """Wait until the user has been quiet for ``idle_s``: True when so, False if the job must stop first, and None
-        when ``interrupt()`` became true meanwhile (the longer wait of the sweep must not starve a prefetch request)."""
+        when ``interrupt()`` became true meanwhile (the longer wait of the sweep must not starve a prefetch request) or there
+        is another plan: a user who keeps moving does not keep the memory from being looked after."""
         while not self._stopped(stale):
-            if interrupt is not None and interrupt():
+            if self._mind_memory() or interrupt is not None and interrupt():
                 return None
             if self.activity.quiet_for(idle_s):
                 return True
@@ -282,7 +321,7 @@ class Warmer:
                 if k < len(side):
                     i = int(side[k])
                     out.append((int(blocks.record[i]), int(blocks.block[i])))
-        return out
+        return [(r, b) for r, b in out if (channel, r, b) not in self._bad] if self._bad else out
 
     def _pop_prefetch(self) -> Optional[tuple[int, int, int]]:
         """The next block to prefetch as ``(channel, record, block)``; the newest request of a channel replaces
@@ -312,8 +351,8 @@ class Warmer:
             self._pos += 1
             blocks = self._blocks(channel)
             record, block = int(blocks.record[i]), int(blocks.block[i])
-            if not self.f.is_kept(record, block, channel):      # (the view or a prefetch may have decoded it already)
-                return channel, record, block
+            if not self.f.is_kept(record, block, channel) and (channel, record, block) not in self._bad:
+                return channel, record, block               # (not one the view or a prefetch has decoded already)
         return None
 
     def _build_order(self, view: Optional[tuple[float, list[int]]]) -> None:
@@ -346,8 +385,10 @@ class Warmer:
             try:
                 self.f.decode_block(record, block, channel, cache=cache)
                 self.decoded += 1
+                self._failures = 0
             except Exception:                               # noqa: BLE001 - background work never takes the viewer down
                 self._failures += 1
+                self._bad.add((channel, record, block))
                 return
         took = time.perf_counter() - started
         perf.count(f"{kind}.block")

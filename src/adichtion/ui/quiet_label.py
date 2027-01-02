@@ -27,6 +27,7 @@ class QuietLabel(QLabel):
         if text == self._text:
             return
         self._text = text
+        self.setAccessibleName(text)            # (a screen reader asks QLabel, which has not been told)
         self._ask_for_room()
         self.update()
 

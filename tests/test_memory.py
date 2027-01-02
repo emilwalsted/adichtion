@@ -3,11 +3,13 @@ are kept (``AdichtFile.keep``) read exactly as the decoder gives them, and the b
 gives memory back when it runs short (``adichtion.ui.warmup``).  Qt-free."""
 import ctypes
 import gc
+import io
 import os
 import sys
 import threading
 import time
 import weakref
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,6 +17,7 @@ import pytest
 import test_channel_slots
 import test_slow_channels
 from adichtion import AdichtFile, memory
+from adichtion import file as file_module
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.memory import Plan, SampleStore, choose, memory_status, pages, short_of_memory
 from adichtion.synth import (SynthChannel, SynthMacChannel, SynthMacRecord, SynthRecord, write_mac_document,
@@ -49,12 +52,52 @@ def test_a_system_that_does_not_say_is_not_an_error(monkeypatch):
     assert choose(1, 1, None, None) is Plan.ON_DEMAND and not short_of_memory(None, None)
 
 
+def test_what_is_free_on_linux(monkeypatch):
+    """What can be had, copies of files included, and not the little that nothing at all uses."""
+    text = "MemTotal:       16000000 kB\nMemFree:          500000 kB\nMemAvailable:    9000000 kB\nHugePages_Total:       0\n"
+    monkeypatch.setattr(memory, "open", lambda *args, **kw: io.StringIO(text), raising=False)
+    assert memory._linux_status() == (9_000_000 * 1024, 16_000_000 * 1024)
+
+
+def test_what_is_free_on_windows(monkeypatch):
+    """Without a page file less can be committed than what is free."""
+    said = {"avail_phys": 9 * GB, "avail_page": 1 * GB}
+
+    def status(ref):
+        ref._obj.total_phys, ref._obj.avail_phys, ref._obj.avail_page = 16 * GB, said["avail_phys"], said["avail_page"]
+        return 1
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=status)), raising=False)
+    assert memory._windows_status() == (1 * GB, 16 * GB)
+    said["avail_page"] = 20 * GB
+    assert memory._windows_status() == (9 * GB, 16 * GB)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="asks sysconf for the size of a page")
+def test_what_is_free_on_a_mac(monkeypatch):
+    """Unused pages, and those with copies of files or what a program has said may go; not what programs have at hand."""
+    class Pages(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint32) for name in ("free", "active", "speculative", "file_backed", "purgeable")]
+
+    def statistics(host, flavour, ref, count):
+        st = ref._obj
+        st.free, st.active, st.speculative, st.file_backed, st.purgeable = 5000, 90_000, 1000, 30_000, 200
+        return 0 if (host, flavour) == (7, 4) else 1
+
+    monkeypatch.setattr(memory, "_mach", lambda: (SimpleNamespace(host_statistics64=statistics), 7, Pages))
+    free, installed = memory._mac_status()
+    assert free == 34_200 * os.sysconf("SC_PAGE_SIZE") and installed == os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    monkeypatch.setattr(memory, "_mach", lambda: (SimpleNamespace(host_statistics64=lambda *args: 5), 7, Pages))
+    assert memory._mac_status() == (None, installed)
+
+
 @pytest.mark.parametrize("samples,overviews,free,installed,plan", [
     (130 * MB, 19 * MB, 14 * GB, 32 * GB, Plan.EVERYTHING),         # half an hour of nine channels on a large computer ...
     (130 * MB, 19 * MB, 1 * GB, 8 * GB, Plan.EVERYTHING),           # ... and on a small one that is busy
     (130 * MB, 19 * MB, 600 * MB, 8 * GB, Plan.OVERVIEWS),          # 512 MB are left alone: 88 are not enough
     (130 * MB, 19 * MB, 520 * MB, 8 * GB, Plan.ON_DEMAND),
     (130 * MB, 19 * MB, 300 * MB, 8 * GB, Plan.ON_DEMAND),          # less than that is free already
+    (130 * MB, 19 * MB, 600 * MB, 4 * GB, Plan.OVERVIEWS),          # the same 512 MB on a computer with 4 GB
     (4 * GB, 300 * MB, 14 * GB, 32 * GB, Plan.EVERYTHING),          # a night of many channels
     (7 * GB, 300 * MB, 14 * GB, 32 * GB, Plan.OVERVIEWS),           # more than half of what is free
     (4 * GB, 300 * MB, 3 * GB, 8 * GB, Plan.OVERVIEWS),
@@ -68,7 +111,7 @@ def test_the_plan(samples, overviews, free, installed, plan):
 
 
 def test_when_memory_is_short():
-    assert not short_of_memory(600 * MB, 8 * GB) and short_of_memory(500 * MB, 8 * GB)
+    assert not short_of_memory(600 * MB, 8 * GB) and short_of_memory(500 * MB, 8 * GB) and short_of_memory(500 * MB, 2 * GB)
     assert not short_of_memory(2100 * MB, 32 * GB) and short_of_memory(2000 * MB, 32 * GB)
     for free in (300 * MB, 3 * GB, 20 * GB):            # what a plan takes never makes it short at once
         room = min(free / 2, free - max(512 * MB, 32 * GB // 16))
@@ -378,6 +421,69 @@ def test_no_room_after_all_falls_back_to_reading_on_demand(files, monkeypatch):
         assert f.plan is Plan.OVERVIEWS and f.held(0, 0, 0, 10) is None and f._cache.nbytes > 0
 
 
+@pytest.mark.parametrize("large", [False, True], ids=["cells", "wider cells"])
+def test_no_room_for_the_finer_summaries_after_all(tmp_path, monkeypatch, large):
+    """The small ones alone are kept then, and the samples not either; what is read is the same."""
+    y = np.cumsum(np.random.default_rng(7).integers(-300, 301, 3 * BLOCK_TICKS)).astype(np.int64)
+    if large:
+        y[BLOCK_TICKS:] += 50_000_000                                  # beyond 24 bits: cells of 64 bits take the place of the others
+    p = tmp_path / "Mac document"
+    write_mac_document(p, [SynthMacChannel("A", 1, "V", 10.24)], [SynthMacRecord(len(y), [y], 1.7e9)], tick_rate=4000)
+    real = file_module.pages
+
+    def little(shape, dtype):
+        if shape[-1] == file_module.SUMMARY_CELLS and np.dtype(dtype) == (np.float64 if large else np.float32):
+            raise MemoryError
+        return real(shape, dtype)
+
+    with AdichtFile(p) as f:
+        want = f.records[0].read_raw(0)
+    monkeypatch.setattr(file_module, "pages", little)
+    with AdichtFile(p) as f:
+        f.keep(Plan.EVERYTHING)
+        assert _load(f) == 3 and np.array_equal(f.records[0].read_raw(0), want)
+        assert f.plan is Plan.ON_DEMAND and f.summary_store(0, 0).cells is None and f.held_blocks(0) == 0
+        assert f.summarised_blocks() == 3 == f.kept_blocks()
+        assert f.summary_store(0, 0).maxs[2].max() == want[2 * BLOCK_TICKS:].max()
+
+
+def test_a_block_that_is_read_while_the_plan_changes_is_kept_whole(files):
+    """Its samples and its summary belong together: the sweep does not come back for the one when it finds the other."""
+    with AdichtFile(files["v29"]) as f:
+        f.decode_block(0, 0, 0)
+        real = f._summaries_lock
+
+        class Between:
+            """The view reads the block, which is in the cache, just before the plan takes the lock."""
+            def __enter__(self):
+                if f._summaries_lock is self:
+                    f._summaries_lock = real
+                    f.decode_block(0, 0, 0)
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                return real.__exit__(*exc)
+
+        f._summaries_lock = Between()
+        f.keep(Plan.EVERYTHING)
+        for _ in range(2):
+            if not f.is_kept(0, 0, 0):
+                f.decode_block(0, 0, 0, cache=False)
+        assert f.is_kept(0, 0, 0) and f.summarised_blocks(0) == 1 == f.held_blocks(0) == f.kept_blocks()
+
+
+def test_a_block_of_a_calculated_channel_is_the_callers_own(documents):
+    with AdichtFile(documents["v29"]["path"]) as f:
+        f.keep(Plan.EVERYTHING)
+        _load(f)
+        for c in (0, 2):                                               # int16 and float32
+            want = f.held(0, c, 0, BLOCK_TICKS).copy()
+            got = f.decode_block(0, 0, c)
+            assert got.dtype == (np.float32 if c else np.int32)
+            got[:] = -1
+            assert np.array_equal(f.held(0, c, 0, BLOCK_TICKS), want) and np.array_equal(f.decode_block(0, 0, c), want)
+
+
 # -- the loading ------------------------------------------------------------------------------------------------------
 
 RATE, N_BLOCKS, CHANNELS = 1000, 30, 3
@@ -515,15 +621,13 @@ def test_memory_that_runs_short_while_loading_stops_at_the_overviews(path, monke
         real, n = f.decode_block, []
         job = Loading(f, ROOM[Plan.EVERYTHING])
 
-        def decode(*a, **k):
-            n.append(f.plan)
-            if len(n) == 40:
-                job.memory.free = 500 * MB
-            elif len(n) == 41:
-                job.memory.free = 600 * MB                              # the samples given back were enough
-            return real(*a, **k)
+        def free():
+            if len(n) < 40:
+                return ROOM[Plan.EVERYTHING], INSTALLED
+            return (500 if f.plan is Plan.EVERYTHING else 600) * MB, INSTALLED     # the samples given back are enough
 
-        monkeypatch.setattr(f, "decode_block", decode)
+        job.warmer.memory = free
+        monkeypatch.setattr(f, "decode_block", lambda *a, **k: (n.append(f.plan), real(*a, **k))[1])
         with job:
             job.wait(lambda: _done(job.warmer))
         assert f.plan is Plan.OVERVIEWS and n == [Plan.EVERYTHING] * 40 + [Plan.OVERVIEWS] * (CHANNELS * N_BLOCKS - 40)
@@ -570,7 +674,6 @@ def test_a_cancelled_job_leaves_the_file_alone(path):
 
 @pytest.mark.skipif(os.name == "nt", reason="the figure is not in /proc on Windows")
 def test_the_cache_of_a_new_file_follows_the_memory_that_is_free(monkeypatch):
-    from adichtion import file as file_module
     monkeypatch.setattr(file_module, "memory_status", lambda: (2 * GB, 8 * GB))
     assert file_module.default_cache_bytes() == 512 * MB
     monkeypatch.setattr(file_module, "memory_status", lambda: (None, None))

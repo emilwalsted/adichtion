@@ -7,7 +7,7 @@ from PySide6.QtGui import QImage
 from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
-from helpers import pump, wait_until
+from helpers import loaded, pump, wait_until
 
 CHANNELS = 9
 
@@ -35,7 +35,7 @@ def _open(qapp, window, path, memory=4 << 30):
     st = window.stack
     st.warmer.idle_s, st.warmer.prefetch_idle_s = 0.0, 1e9
     if memory:
-        assert wait_until(qapp, lambda: st._all_summarised, timeout=30)
+        assert wait_until(qapp, lambda: loaded(st), timeout=30)
     else:
         window.act_warmup.setChecked(False)
     st.set_range(20.0, 40.0)
@@ -100,6 +100,20 @@ def test_the_first_plot_leads_when_it_is_out_of_sight_too(qapp, window, many):
     assert st.plots[1].vb.behind and _range(st, 1) == (20.0, 40.0)
     st.set_visible_channels(range(1, CHANNELS))         # the next one takes over, in the middle of the move
     assert _range(st, 1) == _range(st, CHANNELS - 1) == st.view_range() != (20.0, 40.0)
+
+
+def test_switching_channels_leaves_the_view_where_it_is(qapp, window, many):
+    """A plot is at the time it was switched off at, or scrolled out of sight at, and the first one shown leads the others."""
+    st, _, _ = _open(qapp, window, many)
+    st.set_visible_channels([c for c in range(CHANNELS) if c != 1])
+    st.set_range(50.0, 60.0)
+    assert _at_rest(qapp, st) and _range(st, 1) != (50.0, 60.0)
+    st.set_visible_channels(range(1, CHANNELS))         # the first off, and the one that was off on again: now it leads
+    assert st.view_range() == (50.0, 60.0) and all(_range(st, c) == (50.0, 60.0) for c in range(1, CHANNELS) if not st.plots[c].vb.behind)
+    assert _at_rest(qapp, st) and all(_range(st, c) == (50.0, 60.0) for c in range(1, CHANNELS))
+    st.set_visible_channels([])
+    st.set_visible_channels(range(CHANNELS))            # none, and all of them: nobody knows better than the first
+    assert _at_rest(qapp, st) and len({_range(st, c) for c in range(CHANNELS)}) == 1
 
 
 @pytest.mark.parametrize("memory", [4 << 30, 0])

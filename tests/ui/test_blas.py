@@ -2,7 +2,21 @@
 import subprocess
 import sys
 
+import numpy
+
 from adichtion.ui import blas
+
+
+def test_it_looks_where_numpys_wheels_have_kept_the_library(monkeypatch, tmp_path):
+    """In the package on macOS and, in older wheels, on Windows; beside it elsewhere."""
+    (tmp_path / "numpy").mkdir()
+    monkeypatch.setattr(numpy, "__file__", str(tmp_path / "numpy" / "__init__.py"))
+    assert blas._libraries() == []
+    for place in ("numpy/.dylibs", "numpy.libs", "numpy/.libs"):
+        (tmp_path / place).mkdir()
+        (tmp_path / place / "libscipy_openblas64_-1a2b.so").touch()
+        (tmp_path / place / "libgfortran-3c4d.so").touch()
+    assert blas._libraries() == sorted(str(tmp_path / p / "libscipy_openblas64_-1a2b.so") for p in ("numpy/.dylibs", "numpy.libs", "numpy/.libs"))
 
 
 def test_it_finds_the_library_numpy_brought_and_is_silent_without_one(monkeypatch):

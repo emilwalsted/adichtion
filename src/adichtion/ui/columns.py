@@ -98,7 +98,10 @@ def from_cells(store, r0: int, r1: int, start: np.ndarray, rate: np.ndarray, pie
     """The same for a run of records at once, records ``r0`` to ``r1 - 1``, from min/max cells that are each
     ``1 / CELLS_PER_COLUMN`` of a column wide or less and given to the column they begin in.  ``start`` and ``rate`` are of
     these records; the cells come in the rows of ``store`` (:class:`~adichtion.file.ChannelSummaries`), ``pieces`` and ``count`` being
-    its buckets or its finer cells.  The strokes have the stored values, each record's to be converted (:func:`joined_up`)."""
+    its buckets or its finer cells.  The strokes have the stored values, each record's to be converted (:func:`converted`).
+
+    Neighbouring columns whose cells do not overlap meet half way: the line between them crosses the border somewhere, and a
+    steep flank would otherwise be drawn with holes in it.  They do not where the line is broken: with NaN at the border."""
     w, size = grid.column_s, np.diff(store.samples[r0:r1 + 1])
     with np.errstate(divide="ignore", invalid="ignore"):
         k0 = np.maximum(grid.first, np.floor(start / w)).astype(np.int64)
@@ -116,27 +119,24 @@ def from_cells(store, r0: int, r1: int, start: np.ndarray, rate: np.ndarray, pie
     row = pieces[0].shape[1]
     cell = b * row + np.minimum(-(-(m - store.bounds[b]) * count[b] // np.maximum(store.n[b], 1)), row)
     full = (cell[1:] > cell[:-1]) & (rec[1:] == rec[:-1])
-    at = cell[:-1][full]
-    if not len(at):
+    begin, end = cell[:-1][full], cell[1:][full]
+    if not len(begin):
         return NOTHING
-    end = int(cell[1:][full][-1])
-    lo, hi = np.fmin.reduceat(pieces[0].reshape(-1)[:end], at), np.fmax.reduceat(pieces[1].reshape(-1)[:end], at)
-    return k[:-1][full], lo.astype(np.float64), hi.astype(np.float64), rec[:-1][full] + r0
+    lows, highs = pieces[0].reshape(-1), pieces[1].reshape(-1)
+    lo = np.fmin.reduceat(lows[:end[-1]], begin).astype(np.float64)
+    hi = np.fmax.reduceat(highs[:end[-1]], begin).astype(np.float64)
+    k, rec = k[:-1][full], rec[:-1][full]
 
-
-def joined_up(strokes: Strokes) -> Strokes:
-    """Neighbouring columns whose cells do not overlap meet half way: the line between them crosses the border
-    somewhere, and a steep flank would otherwise be drawn with holes in it.  (Strokes from the samples reach the border as it is.)"""
-    k, lo, hi, rec = strokes
     near = np.flatnonzero((np.diff(k) == 1) & (rec[1:] == rec[:-1]))
+    near = near[(lo[near + 1] > hi[near]) | (hi[near + 1] < lo[near])]
+    last = end[near] - 1                                                # the cell before the border ...
+    of = last // row                                                    # ... of a block that may not fill its row
+    last = np.where(end[near] % row == 0, of * row + np.maximum(count[of], 1) - 1, last)
+    near = near[np.isfinite(lows[last]) & np.isfinite(lows[begin[near + 1]])]
     up, down = near[lo[near + 1] > hi[near]], near[hi[near + 1] < lo[near]]
     middle_up, middle_down = (hi[up] + lo[up + 1]) / 2, (lo[down] + hi[down + 1]) / 2
-    lo, hi = lo.copy(), hi.copy()
-    hi[up] = np.maximum(hi[up], middle_up)
-    lo[up + 1] = np.minimum(lo[up + 1], middle_up)
-    lo[down] = np.minimum(lo[down], middle_down)
-    hi[down + 1] = np.maximum(hi[down + 1], middle_down)
-    return k, lo, hi, rec
+    hi[up], lo[up + 1], lo[down], hi[down + 1] = middle_up, middle_up, middle_down, middle_down
+    return k, lo, hi, rec + r0
 
 
 def curve(strokes: Strokes, grid: PixelGrid) -> tuple[np.ndarray, np.ndarray]:

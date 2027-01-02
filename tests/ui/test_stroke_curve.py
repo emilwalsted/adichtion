@@ -81,6 +81,28 @@ def test_a_pan_moves_the_picture_by_whole_pixels_and_changes_nothing_else(qapp, 
     assert st.view_range() == (10.0, 30.0) and np.array_equal(_ink(p), before)
 
 
+@pytest.mark.parametrize("off", [0.2, 0.5, 0.8])
+def test_a_view_part_of_a_pixel_off_is_drawn_on_whole_ones(qapp, window, two_blocks, off):
+    st, p = _open(qapp, window, two_blocks, 10.0, 30.0)
+    before, x, w = _ink(p), p._curve_x, st.column_s()
+    st.set_range(10.0 + off * w, 30.0 + off * w)
+    assert p._curve_x is x and st.column_s() == pytest.approx(w, rel=1e-9)
+    ink = _ink(p)
+    assert ink.any(axis=0).all()
+    assert np.array_equal(ink, before) or np.array_equal(ink[:, :-1], before[:, 1:])        # at most half a pixel aside
+
+
+def test_a_zoom_of_y_makes_the_strokes_anew(qapp, window, two_blocks):
+    st, p = _open(qapp, window, two_blocks, 10.0, 30.0)
+    p.auto_y()
+    before = _ink(p)
+    for factor in (1.3, 0.4):
+        p.zoom_y(factor)
+        ink = _ink(p)
+        p.curve.set_curve(p._curve_x, p._curve_y, p._column_s)
+        assert ink.any(axis=0).mean() > 0.3 and np.array_equal(ink, _ink(p)) and not np.array_equal(ink, before)
+
+
 def test_no_line_is_drawn_from_one_block_to_the_next(qapp, window, two_blocks):
     st, p = _open(qapp, window, two_blocks, 60.0, 68.0)         # the border is at 64 s
     assert np.isnan(p._curve_y).sum() == 1

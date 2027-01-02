@@ -210,7 +210,7 @@ def test_nan_and_infinities_are_left_out():
     store.put(0, nothing)
     strokes = columns.from_cells(store, 0, 1, np.zeros(1), np.ones(1), store.cells, store.cell_count, grid)
     assert columns.converted(strokes, lambda v: v)[0].size == 0
-    assert columns.curve(columns.NOTHING, grid)[0].size == 0 and columns.joined_up(columns.NOTHING)[0].size == 0
+    assert columns.curve(columns.NOTHING, grid)[0].size == 0
 
 
 def test_a_mac_document_with_a_slow_channel(tmp_path):
@@ -227,6 +227,109 @@ def test_a_mac_document_with_a_slow_channel(tmp_path):
             x, y, _level, column = lod.detail_for_range(f, tl, channel, grid)
             assert column == w
             same(strokes(x, y, grid), truth(f, tl, channel, grid), 1e-9 * np.nanmax(np.abs(y)))
+
+
+def test_a_piece_of_a_summary_is_an_eighth_of_a_column_or_less(path):
+    """Each goes to the column it begins in: the wider they are, the more a stroke has of the next one (docs/beslutninger.md)."""
+    with AdichtFile(path) as f:
+        f.keep(Plan.EVERYTHING)
+        _rate, _block, widest = lod._rate_and_widths(f, Timeline(f), 0)
+        assert widest == {32: BLOCK_TICKS / 32 / RATE, 512: BLOCK_TICKS / 512 / RATE}
+        for pieces, seconds in widest.items():
+            assert lod._pieces_per_block(f, 8.0 * seconds, widest) == pieces != lod._pieces_per_block(f, 7.99 * seconds, widest)
+
+
+def _decoded(f, plan):
+    f.keep(plan)
+    for rec in f.records:
+        for c in range(f.n_channels):
+            for b in range(rec.n_blocks(c)):
+                f.decode_block(rec.index, b, c)
+    return Timeline(f)
+
+
+@pytest.mark.parametrize("plan", list(Plan), ids=lambda p: p.value)
+def test_a_channel_with_few_samples_in_a_block_has_no_holes(tmp_path, plan):
+    """A temperature at 10 Hz beside signals at 4 kHz has 40 samples in a block: its summaries have 32 and 40 pieces, not 512."""
+    y = (8000 * np.sin(np.arange(2400) / 30.0)).astype(np.int64)
+    p = tmp_path / "Mac document"
+    write_mac_document(p, [SynthMacChannel("CO2", 400, "V", 10.24)], [SynthMacRecord(2400 * 400, [y], 1.7e9)], tick_rate=4000)
+    with AdichtFile(p) as f:
+        tl = _decoded(f, plan)
+        for columns_, span in ((1550, 100.0), (1000, 240.0), (900, 60.0), (700, 240.0), (300, 240.0), (290, 240.0), (37, 240.0), (20, 240.0)):
+            grid = PixelGrid(span / columns_, 0.0, 0, columns_)
+            x, v, _level, column = lod.detail_for_range(f, tl, 0, grid)
+            assert column == grid.column_s
+            got, want = strokes(x, v, grid), truth(f, tl, 0, grid)
+            assert sorted(got) == sorted(want), (columns_, span)
+            step = np.abs(np.diff(f.records[0].read(0))).max()                  # no further from the truth than a piece of two samples
+            same(got, want, 2 * step)
+
+
+def test_a_channel_whose_samples_end_before_its_record_is_waited_for(tmp_path):
+    """The view begins after the last sample of a slow channel: the blocks of the records after it are still to be decoded."""
+    channels = [SynthChannel("Fast"), SynthChannel("Slow", "int16", ("u", 1.0, 0.0), 10.0, rate_hz=10)]
+    records = []
+    for i, (ticks, slow) in enumerate([(60000, 100), (5000, 50), (20000, 200), (5000, 50)]):
+        r = SynthRecord(ticks, start_utc=1_700_000_000.0 + 1e4 * i)
+        r.data = {0: np.zeros(ticks, np.int32), 1: np.full(slow, 20000, np.int32)}
+        records.append(r)
+    p = tmp_path / "short.adicht"
+    write_synthetic(p, channels, records, tick_rate=RATE)
+    for plan in Plan:
+        with AdichtFile(p) as f:
+            f.keep(plan)
+            tl, grid = Timeline(f), PixelGrid(1.0, 55.0).over(55.0, 90.0)
+            f.decode_block(1, 0, 1)
+            f.decode_block(3, 0, 1)
+            assert not lod.at_hand(f, tl, 1, grid)                              # (the block of the third record is missing)
+            x, y, _level, _column = lod.detail_for_range(f, tl, 1, grid)
+            got = strokes(x, y, grid)
+            assert min(got) == 5 and max(got) == 34 and sum(map(len, got.values())) >= 30
+            assert np.allclose(y[np.isfinite(y)], f.records[0].read(1)[0]) and y[0] != 0
+
+
+@pytest.mark.parametrize("plan", list(Plan), ids=lambda p: p.value)
+def test_a_line_that_is_broken_is_not_drawn_across_the_break(tmp_path, plan):
+    """A calculated channel at 0, without a value for a tenth of a second, and on at 1, and so on."""
+    n = 20 * BLOCK_TICKS
+    y = np.zeros(n, np.float32)
+    gaps = list(range(5000, n - 5000, 7919))
+    for at in gaps:
+        y[at:at + 100] = np.nan
+        y[at + 100:] = 1.0 - y[at - 1]
+    r = SynthRecord(n)
+    r.data = {0: y}
+    p = tmp_path / "gaps.adicht"
+    write_synthetic(p, [SynthChannel("Calc", "float32", None, 10.0, lsb=1.0, unpacked_blocks=[(0, b) for b in range(20)])], [r], tick_rate=RATE)
+    with AdichtFile(p) as f:
+        tl = _decoded(f, plan)
+        for w in (0.011, 0.26, 0.3, 0.4, 0.6, 1.0):
+            grid = PixelGrid(w, 0.0, 0, int(n / RATE / w))
+            got = strokes(*lod.detail_for_range(f, tl, 0, grid)[:2], grid)
+            k = np.arange(n) // (w * RATE)                                      # the column of each sample
+            clean = [g for g in gaps if k[g - 1] != k[g + 100 - 32]]            # no column holds both levels (a cell is 31 samples wide)
+            assert len(clean) >= 2
+            for g in clean:
+                for at in (g - 1, g + 100):
+                    for lo, hi in got[int(k[at])]:
+                        assert lo == hi == pytest.approx(y[at]), (w, g)
+
+
+def test_wider_cells_are_seen_by_those_who_took_the_summaries_before(tmp_path):
+    """Counts beyond 24 bits ask for cells of 64 bits, which take the place of the others while the file is being read."""
+    y = np.full(3 * BLOCK_TICKS, 50_000_000, np.int64)
+    y[:BLOCK_TICKS] = 1000
+    p = tmp_path / "Mac document"
+    write_mac_document(p, [SynthMacChannel("Wide", 1, "V", 10.24)], [SynthMacRecord(len(y), [y], 1.7e9)], tick_rate=4000)
+    with AdichtFile(p) as f:
+        f.keep(Plan.OVERVIEWS)
+        f.decode_block(0, 0, 0)
+        store = f.summary_store(0, 0)
+        assert store.cells[0].dtype == np.float32
+        f.decode_block(0, 1, 0)
+        assert store.have[1] and store.cells[0].dtype == np.float64
+        assert (store.cells[0][1] == 50_000_000).all() and (store.cells[0][0] == 1000).all()
 
 
 def test_a_block_the_file_does_not_hold_leaves_the_others_in_place(path, monkeypatch):

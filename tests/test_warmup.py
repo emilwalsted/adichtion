@@ -11,8 +11,9 @@ from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.memory import Plan
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
+from adichtion.ui import warmup
 from adichtion.ui.timeline import Timeline
-from adichtion.ui.warmup import MAX_FAILURES, Activity, Warmer, channel_blocks
+from adichtion.ui.warmup import Activity, Warmer, channel_blocks
 
 TICKS = (13 * BLOCK_TICKS + 5000, 7000)             # 14 blocks, the last one short; a single short block
 RATE = 1000
@@ -54,11 +55,13 @@ def run_for(w, seconds=None, until=None, timeout=10.0, reports=None):
     reports = [] if reports is None else reports
     t = threading.Thread(target=lambda: out.setdefault("n", w.run(stop.is_set, reports.append)))
     t.start()
-    end = time.monotonic() + (seconds if seconds is not None else timeout)
-    while time.monotonic() < end and not (until is not None and until()):
-        time.sleep(0.005)
-    stop.set()
-    t.join(5)
+    try:
+        end = time.monotonic() + (seconds if seconds is not None else timeout)
+        while time.monotonic() < end and not (until is not None and until()):
+            time.sleep(0.005)
+    finally:
+        stop.set()
+        t.join(5)
     assert not t.is_alive()
     return out["n"], reports
 
@@ -299,7 +302,8 @@ def test_cancel_returns_after_the_block_in_flight_and_nothing_follows(f, monkeyp
 
 
 def test_a_file_that_keeps_failing_is_left_alone(f, monkeypatch):
-    calls = []
+    monkeypatch.setattr(warmup, "MAX_FAILURES", 5)
+    calls, reports = [], []
 
     def boom(*a, **k):
         calls.append(1)
@@ -307,8 +311,100 @@ def test_a_file_that_keeps_failing_is_left_alone(f, monkeypatch):
 
     monkeypatch.setattr(f, "decode_block", boom)
     w = warmer(f)
-    n, _ = run_for(w, timeout=5)
-    assert n == 0 and len(calls) == MAX_FAILURES
+    n, _ = run_for(w, until=lambda: (0, 0) in reports, reports=reports)
+    assert n == 0 and len(calls) == 5 and w.given_up and w.finished and reports.count((0, 0)) == 1
+
+
+def _damaged(f, monkeypatch, bad, calls):
+    """``f`` as if the blocks ``bad`` (record, block, channel) could not be decoded; ``calls`` gets every block asked for."""
+    real = f.decode_block
+
+    def decode(r, b, c, cache=True):
+        calls.append((r, b, c))
+        if (r, b, c) in bad:
+            raise ValueError("damaged")
+        return real(r, b, c, cache)
+
+    monkeypatch.setattr(f, "decode_block", decode)
+
+
+def test_a_damaged_stretch_is_passed_over(f, monkeypatch):
+    bad, calls, reports = {(0, b, c) for b in range(4, 7) for c in range(3)}, [], []
+    _damaged(f, monkeypatch, bad, calls)
+    per = BLOCK_TICKS / RATE
+    w = warmer(f)
+    w.set_view(5.5 * per, [0, 1, 2])                               # the user looks at it: it is the first the sweep comes to
+    run_for(w, until=lambda: w.finished, reports=reports)
+    assert w.finished and not w.given_up and reports[-1] == (3 * N_BLOCKS, 3 * N_BLOCKS)
+    assert w.decoded == 3 * N_BLOCKS - 9 == f.summarised_blocks() and sorted(calls) == sorted(set(calls)) and bad <= set(calls)
+    calls.clear()
+    w.request_prefetch(1, (2 * per, 4 * per), (5 * per, 9 * per))  # the view next to it: blocks 2, 3 and 5 to 8
+    w.set_view(3.5 * per, [1])
+    run_for(w, until=lambda: w.decoded >= 3 * N_BLOCKS - 9 + 4)
+    assert sorted(calls) == [(0, 2, 1), (0, 3, 1), (0, 7, 1), (0, 8, 1)]
+
+
+def test_the_memory_is_looked_after_when_the_loading_has_been_given_up(f, monkeypatch):
+    monkeypatch.setattr(warmup, "MAX_FAILURES", 5)
+    monkeypatch.setattr(warmup, "MEMORY_LOOK_S", 0.02)
+    monkeypatch.setattr(warmup, "IDLE_POLL_S", 0.01)
+    bad, calls, free = {(0, b, c) for b in range(2, 14) for c in range(3)}, [], [4 << 30]
+    _damaged(f, monkeypatch, bad, calls)
+    w = warmer(f, memory=lambda: (free[0], 8 << 30))
+    w.set_view(0.0, [0, 1, 2])
+    seen = []
+
+    def short():                                                   # of memory, once it has given up
+        if w.given_up and not seen:
+            seen.append((f.plan, f.held_blocks(0)))
+            free[0] = 100 << 20
+        return f.plan is Plan.ON_DEMAND
+
+    run_for(w, until=short)
+    assert seen == [(Plan.EVERYTHING, 2)] and f.plan is Plan.ON_DEMAND and f.held_blocks(0) == 0
+    free[0] = 4 << 30
+    w.set_warm(False)
+    run_for(w, until=lambda: f.plan is Plan.OVERVIEWS)
+    assert not w.given_up
+    bad.clear()                                                    # (the drive is there again)
+    w.set_warm(True)                                               # switched off and on: another try, from the beginning
+    run_for(w, until=lambda: w.finished)
+    assert w.progress() == (3 * N_BLOCKS, 3 * N_BLOCKS) == (f.kept_blocks(), 3 * N_BLOCKS) and f.plan is Plan.EVERYTHING
+
+
+def test_memory_that_runs_short_is_given_back_while_the_user_never_rests(f, monkeypatch):
+    monkeypatch.setattr(warmup, "LOADING_LOOK_S", 0.02)
+    free, act = [(1 << 29) + (1 << 20)], Activity(lambda: 0.0)
+    act.touch()                                                    # he goes on and on
+    w = warmer(f, activity=act, idle_s=0.4, memory=lambda: (free[0], 8 << 30))
+    plans = []
+
+    def step():
+        plans.append(f.plan)
+        free[0] = 100 << 20
+        return f.plan is Plan.ON_DEMAND
+
+    run_for(w, until=step)
+    assert plans[0] is Plan.OVERVIEWS and plans[-1] is Plan.ON_DEMAND and w.decoded == 0
+
+
+def test_a_document_without_a_table_of_its_blocks_is_loaded_too(tmp_path):
+    """Its Map stream can only be scanned (docs/FORMAT.md): the blocks are known from the headers in the chain."""
+    rng = np.random.default_rng(9)
+    records = [SynthRecord(t, data={c: np.cumsum(rng.integers(-40, 41, t)).astype(np.int32) for c in range(2)}) for t in (6 * BLOCK_TICKS + 99, 500)]
+    maps = {}
+    for layout in ("sequential", "legacy"):
+        p = tmp_path / f"{layout}.adicht"
+        write_synthetic(p, [SynthChannel("A"), SynthChannel("B")], records, tick_rate=RATE, layout=layout)
+        with AdichtFile(p) as doc:
+            assert (len(doc.block_table(0).record) == 0) == (layout == "legacy")
+            maps[layout] = [channel_blocks(doc, Timeline(doc), c) for c in range(2)]
+            w = warmer(doc, memory=lambda: (4 << 30, 8 << 30))
+            run_for(w, until=lambda: w.finished)
+            assert w.progress() == (16, 16) and doc.plan is Plan.EVERYTHING and [doc.held_blocks(c) for c in range(2)] == [8, 8]
+    for a, b in zip(*maps.values()):
+        assert np.array_equal(a.record, b.record) and np.array_equal(a.block, b.block)
+        assert np.allclose(a.start, b.start) and np.allclose(a.stop, b.stop)
 
 
 # -- prefetch ---------------------------------------------------------------------------------------------

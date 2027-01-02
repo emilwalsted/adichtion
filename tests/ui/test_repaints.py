@@ -231,6 +231,33 @@ def test_a_burst_of_queued_moves_is_drawn_and_never_leaves_the_plots_held(counte
     assert sorted({k for k, _ in counted.seen}) == sorted(st.visible_channels)
 
 
+def test_an_error_while_the_picture_is_made_does_not_freeze_the_plots(qapp, window, synthetic, monkeypatch):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 12.0)
+    before, tried = st.one_paint._before, []
+
+    def fails():
+        if not tried:
+            tried.append(st.updatesEnabled())
+            raise RuntimeError("once")
+        before()
+
+    monkeypatch.setattr(st.one_paint, "_before", fails)
+    monkeypatch.setattr("sys.excepthook", lambda *exc: None)        # (the app's own hook shows it)
+    st.set_range(11.0, 13.0)
+    assert not st.updatesEnabled()
+    while not tried:
+        try:
+            pump(qapp, 0.01)
+        except RuntimeError:                        # (some versions of PySide hand it on from processEvents)
+            pass
+    assert tried == [False]
+    assert wait_until(qapp, lambda: st.updatesEnabled() and window.readout.updatesEnabled() and not st.one_paint._held, timeout=5)
+    _settled(qapp, st, 12.0, 14.0)
+    assert wait_until(qapp, lambda: st.updatesEnabled() and not st.one_paint._held, timeout=5)
+
+
 def test_updates_are_released_when_the_window_is_hidden_or_the_file_goes_mid_move(qapp, window, synthetic):
     window.open_file_sync(synthetic["path"])
     st = window.stack
@@ -318,7 +345,9 @@ def test_the_label_of_an_axis_is_set_when_it_changes_only(qapp, window, syntheti
     real = type(axis)._updateLabel
     monkeypatch.setattr(type(axis), "_updateLabel", lambda self: done.append(1) or real(self))
     st._master().vb.pan_fraction(0.2)
-    assert not done and axis.range == pytest.approx(list(st.view_range()))  # the range is new, the label is not
+    assert axis.range == pytest.approx(list(st.view_range()))
+    if hasattr(type(axis), "getSIPrefixEnableRanges"):      # (pyqtgraph 0.14: an older one does not say when the label would change)
+        assert not done                                     # the range is new, the label is not
     axis.setLabel("Seconds")
     assert done and "Seconds" in axis.label.toPlainText()
 
@@ -338,8 +367,9 @@ def test_the_grid_lines_are_worked_out_once_and_are_pyqtgraphs_own(qapp, window,
     st._master().vb.pan_fraction(0.123)
     pump(qapp, 0.1)
     assert len(asked) == 2                              # for all the plots without numbers, and for the one with them
-    # the same lines, colours and pixels as pyqtgraph's own painting
-    for t0, t1 in ((10.0, 20.0), (3.21, 3.27), (0.0, st.timeline.duration_s)):
+    # the same lines, colours and pixels as pyqtgraph's own painting; the whole file, and from its start to 20 s and 10 s: one
+    # after the other, as they only differ in where they end
+    for t0, t1 in ((10.0, 20.0), (3.21, 3.27), (0.0, st.timeline.duration_s), (0.0, 20.0), (0.0, 10.0), (20.0, 40.0), (10.0, 20.0)):
         _settled(qapp, st, t0, t1)
         picture = QPicture()
         painter = QPainter(picture)
@@ -359,3 +389,76 @@ def test_the_grid_lines_are_worked_out_once_and_are_pyqtgraphs_own(qapp, window,
         a, b = (np.frombuffer(im.constBits(), np.uint8).reshape(im.height(), im.width(), 4).astype(int) for im in (old, new))
         off = np.abs(a - b).max(axis=2)
         assert not off.any(), (t0, t1, int((off > 0).sum()), int(off.max()), np.unique(np.nonzero(off)[1])[:20])
+
+
+def test_the_grid_line_at_the_very_end_is_drawn_at_every_width(qapp, window, synthetic):
+    """Rounding can place it a hair's breadth outside the plot, and pyqtgraph draws it all the same."""
+    from PySide6.QtCore import QRectF
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    st.set_range(0.0, 45.0)
+    p = st.plots[st.visible_channels[0]]
+    axis, r = p.item.getAxis("bottom"), p.item.getAxis("bottom").geometry()
+    lost = []
+    for width in range(300, 1500):
+        axis.setGeometry(QRectF(r.x(), r.y(), width, r.height()))
+        at = np.concatenate([xs for _pen, xs in axis._grid_lines(width)])
+        if not np.isclose(at, width, atol=1e-6).any():
+            lost.append(width)
+    axis.setGeometry(r)
+    assert not lost
+
+
+def _pixels(image):
+    image = image.convertToFormat(image.Format.Format_RGB32)
+    return np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)[:, :, :3].astype(int).copy()
+
+
+def test_what_is_painted_anew_fits_the_rest(qapp, window, synthetic, monkeypatch):
+    """A cursor that moves, an interval that grows, a pan and a zoom of y leave the same pixels as a window painted from scratch."""
+    monkeypatch.setattr(window.infer_runner, "submit", lambda *a, **kw: 0)          # (a definition that arrives is a new label)
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 20.0)
+    window.act_warmup.setChecked(False)
+    pump(qapp, 0.2)
+    plots = [st.plots[c].widget.viewport() for c in st.visible_channels]
+    p = st.plots[st.visible_channels[0]]
+    acts = {"a cursor": lambda: st.set_cursor(12.0), "moved": lambda: st.set_cursor(16.123), "a little": lambda: st.set_cursor(16.2),
+            "less than a pixel": lambda: st.set_cursor(16.2 + 0.4 * st.column_s()), "an interval": lambda: st.set_selection(14.0, 15.0),
+            "a larger one": lambda: st.set_selection(14.0, 15.5), "a smaller one": lambda: st.set_selection(14.3, 15.1),
+            "a pan": lambda: p.vb.pan_fraction(0.0413), "back": lambda: p.vb.pan_fraction(-0.0213), "a zoom of y": lambda: p.zoom_y(0.3),
+            "the cursor again": lambda: st.set_cursor(14.0), "none": lambda: st.set_cursor(None)}
+
+    def screen():
+        return [_pixels(window.screen().grabWindow(window.winId(), *_place(v, window)).toImage()) for v in plots]
+
+    def _place(v, w):
+        at = v.mapTo(w, v.rect().topLeft())
+        return at.x(), at.y(), v.width(), v.height()
+
+    shown = []
+    for name, act in acts.items():
+        act()
+        pump(qapp, 0.15)
+        now = screen()
+        for v in plots:
+            v.update()
+        pump(qapp, 0.05)
+        anew = screen()
+        assert [int((a != b).any(axis=2).sum()) for a, b in zip(now, anew)] == [0] * len(plots), name
+        shown.append(now[0])
+    assert len({s.tobytes() for s in shown}) >= len(shown) - 2      # (each of them could be seen)
+
+
+@pytest.mark.parametrize("ratio,whole", [(1.0, True), (2.0, True), (1.25, False), (2.25, False)])
+def test_a_viewport_covers_its_ground_alone_only_on_whole_pixels(qapp, window, synthetic, monkeypatch, ratio, whole):
+    """At 125 % the lower edge of a plot can lie inside a row of pixels, and what is under the plot has to fill the rest of it."""
+    from PySide6.QtCore import Qt
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    for widget in (st.plots[0].widget, st.strip):
+        view = widget.viewport()
+        monkeypatch.setattr(type(widget), "devicePixelRatioF", lambda self: ratio)
+        QCoreApplication.sendEvent(widget, QEvent(QEvent.DevicePixelRatioChange))
+        assert view.testAttribute(Qt.WA_OpaquePaintEvent) is whole and view.autoFillBackground() is not whole

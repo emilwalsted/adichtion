@@ -344,10 +344,12 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QSplashScreen
     import adichtion.ui.app as appmod
-    icon_calls = []
+    from adichtion.ui import blas
+    icon_calls, thread_calls = [], []
     real_set_icon = appmod._set_application_icon
     monkeypatch.setattr(appmod, "_set_application_icon",
                         lambda app: icon_calls.append(app) or real_set_icon(app))
+    monkeypatch.setattr(blas, "use_one_thread", lambda: thread_calls.append(1))
     seen = {"splash": False}
     t0 = time.monotonic()
 
@@ -381,7 +383,7 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
     assert seen["revealed_ms"] >= appmod.MIN_SPLASH_MS - 50
     assert not any(isinstance(w, QSplashScreen) and w.isVisible() for w in qapp.topLevelWidgets())
     assert appmod.startup_path(["x", "nope.adicht"]) is None
-    assert icon_calls == [qapp]
+    assert icon_calls == [qapp] and thread_calls == [1]
 
 
 def test_cursor_keys_move_by_sample_and_second(qapp, window, synthetic):
@@ -452,6 +454,34 @@ def test_mark_interval_selects_it_and_shows_all_of_it(qapp, window, synthetic):
     # a block's own interval is labelled with that block only, not with the one that starts where it ends
     window.info._mark_interval("block", 0)
     assert "Block 1" in window.data.where.text() and "Blocks" not in window.data.where.text()
+
+
+def test_the_definitions_of_the_file_before_are_not_looked_for(qapp, window, synthetic, tmp_path, monkeypatch):
+    """Nor shown, should one be on its way when another file is opened: one that has no calculated channels itself."""
+    from adichtion import infer
+    from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
+    plain = str(tmp_path / "plain.adicht")
+    write_synthetic(plain, [SynthChannel(t) for t in ("A", "B", "C")], [SynthRecord(5000, data={c: np.arange(5000) % 100 for c in range(3)})])
+    at_work, go_on, steps = threading.Event(), threading.Event(), []
+
+    def infer_channel(rec, c, length, between):
+        steps.append(c)
+        at_work.set()
+        go_on.wait(20)
+        between()
+        steps.append("the whole of it")
+        return []
+
+    monkeypatch.setattr(infer, "infer_channel", infer_channel)
+    monkeypatch.setattr(window.stack.activity, "quiet_for", lambda s: True)
+    window.open_file_sync(synthetic["path"])
+    assert wait_until(qapp, at_work.is_set, timeout=20)
+    job = window._infer_job
+    window.open_file_sync(plain)
+    window._on_progress(job, "infer", (2, "Flow, smoothed"))        # (it was in the queue)
+    go_on.set()
+    pump(qapp, 0.3)
+    assert steps == [2] and window.definitions == {}
 
 
 def test_the_definitions_are_worked_out_when_the_user_is_quiet(monkeypatch):

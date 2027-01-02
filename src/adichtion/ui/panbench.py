@@ -92,7 +92,7 @@ def run_pan(path: str, steps: int = DEFAULT_STEPS, pause_ms: int = DEFAULT_PAUSE
         stack = w.stack
         if stack.timeline is None or not stack.visible_channels:
             raise ValueError("the file has no channel with data to show")
-        loaded = _wait(app, lambda: stack._all_summarised, LOAD_TIMEOUT_S)
+        loaded = _wait(app, lambda: stack.warmer.finished, LOAD_TIMEOUT_S)
         duration = stack.timeline.duration_s
         span = min(view_s, duration / 4.0)                # a view with room to pan: at most a quarter of a short file
         t0 = max(0.0, duration / 2.0 - span / 2.0)

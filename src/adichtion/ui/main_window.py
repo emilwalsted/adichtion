@@ -462,6 +462,8 @@ class MainWindow(QMainWindow):
         old = self.file
         if self._export_cancel is not None:
             self._export_cancel.set()               # an export still reading the old file stops (nothing is left behind)
+        # so does the search for the definitions of its calculated channels, and what it still has to say is not for this file
+        self._infer_job = self.infer_runner.submit("infer", lambda stale, report: None)
         self.file = f
         with perf.span("install.timeline"):
             self.timeline = Timeline(f) if f is not None else None
