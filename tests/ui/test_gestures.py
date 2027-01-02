@@ -1,13 +1,9 @@
 """Two fingers on a trackpad: the picture follows them point for point, a swipe is a pan or a zoom to its end, a zoom
 stops with the fingers, and a pinch zooms around them.  A wheel mouse and the y-axis work as they always did."""
-import sys
-
 import pytest
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QNativeGestureEvent, QPointingDevice, QWheelEvent
 from PySide6.QtWidgets import QApplication
-
-from adichtion.ui.channel_stack import ChannelPlotWidget
 
 B, U, E, M = Qt.ScrollBegin, Qt.ScrollUpdate, Qt.ScrollEnd, Qt.ScrollMomentum
 
@@ -135,7 +131,7 @@ def test_over_the_y_axis_the_wheel_zooms_that_axis_alone(st):
 
 
 def test_a_shake_of_the_wheel_reaches_the_plots_through_qt(st, qapp):
-    """The same through the event system: the viewport passes it on, and the pinch does not end up in the scene."""
+    """The same through the event system: the viewport passes it on."""
     f = Fingers(st)
     x0 = st.view_range()[0]
     for phase, dx in ((B, 0), (U, -20), (U, -20), (E, 0)):
@@ -143,4 +139,3 @@ def test_a_shake_of_the_wheel_reaches_the_plots_through_qt(st, qapp):
         ev = QWheelEvent(f.at, g, QPoint(dx, 0), QPoint(2 * dx, 0), Qt.NoButton, Qt.NoModifier, phase, False)
         QApplication.sendEvent(f.view.viewport(), ev)
     assert _points(st, x0) == pytest.approx(40.0, abs=0.51)
-    assert isinstance(f.view, ChannelPlotWidget) and QEvent.NativeGesture and sys.platform

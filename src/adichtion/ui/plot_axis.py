@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pyqtgraph as pg
-from PySide6.QtGui import QFontMetrics
+import pyqtgraph.Qt.internals                   # noqa: F401 - PrimitiveArray: lines handed to Qt as one array
+from PySide6.QtCore import QLineF
+from PySide6.QtGui import QColor, QFontMetrics, QPen
 
 from .. import perf
 
@@ -75,7 +78,56 @@ class TimedAxisMixin:
 
 
 class TimedAxis(TimedAxisMixin, pg.AxisItem):
-    """The plain axis (the bottom time axis) with the timing hooks."""
+    """The time axis under a plot.  Only the lowest one shows numbers; the others are there for their vertical grid lines,
+    which are the same in every plot.  Those are worked out once per move, by the first plot that is painted, and drawn
+    straight on the painter by all of them, where pyqtgraph would do it all over again for each."""
+
+    _shared: dict = {}                          # the lines of the latest moves: what they follow from -> [(pen, x positions)]
+
+    def paint(self, p, opt, widget):
+        if self.orientation != "bottom" or self.grid is False or self.style["showValues"] or self.logMode or self._tickLevels is not None:
+            super().paint(p, opt, widget)
+            return
+        own = self.mapRectFromParent(self.geometry())
+        plot = self.linkedView().mapRectToItem(self, self.linkedView().boundingRect())
+        p.save()
+        p.setRenderHint(p.RenderHint.Antialiasing, False)
+        p.setClipRect(own.united(plot).adjusted(-2, -2, 2, 2))      # (see drawPicture)
+        p.setPen(self.pen())
+        p.drawLine(own.topLeft() + pg.Point(-1.0, 1.0), own.topRight() + pg.Point(1.0, 1.0))
+        for pen, x in self._grid_lines(own.width()):
+            if len(x):
+                lines = pg.Qt.internals.PrimitiveArray(QLineF, 4)
+                lines.resize(len(x))
+                ends = lines.ndarray()
+                ends[:, 0] = ends[:, 2] = x
+                ends[:, 1], ends[:, 3] = plot.top(), own.top()
+                p.setPen(pen)
+                p.drawLines(*lines.drawargs())
+        p.restore()
+
+    def _grid_lines(self, width: float) -> list:
+        """``[(pen, x positions)]`` per tick level, just as ``AxisItem.generateDrawSpecs`` places and colours them."""
+        r0, r1 = self.range
+        pen = self.tickPen()
+        unit = abs(r1 - r0) * 1e-9 or 1.0       # the ranges of linked plots differ in their last bit
+        key = (round(r0 / unit), round(r1 / unit), width, self.grid, pen.color().rgba())
+        lines = self._shared.get(key)
+        if lines is None:
+            scale = width / (r1 - r0) if r1 != r0 else 1.0
+            length = width + 2.0                # pyqtgraph measures from one pixel beyond each end
+            lines = []
+            for i, (_spacing, values) in enumerate(self.tickValues(r0, r1, length)):
+                x = np.asarray(values, dtype=float) * scale - r0 * scale        # (in its order: the same rounding)
+                level = QPen(pen)
+                color = QColor(pen.color())
+                color.setAlpha(int(255 / (i + 1) * self.grid / 255.0 * min(max(0.05 * length / (len(values) + 1), 0.0), 1.0)))
+                level.setColor(color)
+                lines.append((level, x[(x >= 0.0) & (x <= width)]))
+            if len(self._shared) > 8:
+                self._shared.clear()
+            self._shared[key] = lines
+        return lines
 
 
 class MinPitchAxis(TimedAxisMixin, pg.AxisItem):

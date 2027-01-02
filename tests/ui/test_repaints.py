@@ -1,6 +1,7 @@
 """One repaint per plot per move (P4): a pan or zoom must not make a plot paint twice, once for the new range and
 once more because pyqtgraph applied the view transform lazily inside the first paint, and the coarse picture of an
 uncovered view is set in the same event-loop turn as the move, not by the debounced pass."""
+import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QObject
 
@@ -293,3 +294,41 @@ def test_the_label_of_an_axis_is_set_when_it_changes_only(qapp, window, syntheti
     assert not done and axis.range == pytest.approx(list(st.view_range()))  # the range is new, the label is not
     axis.setLabel("Seconds")
     assert done and "Seconds" in axis.label.toPlainText()
+
+
+def test_the_grid_lines_are_worked_out_once_and_are_pyqtgraphs_own(qapp, window, synthetic, monkeypatch):
+    from PySide6.QtGui import QPainter, QPicture
+    from adichtion.ui.plot_axis import TimedAxis
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 20.0)
+    p = st.plots[st.visible_channels[0]]
+    axis = p.item.getAxis("bottom")
+    assert not axis.style["showValues"]
+    asked = []
+    real = TimedAxis.tickValues
+    monkeypatch.setattr(TimedAxis, "tickValues", lambda self, *a: asked.append(self) or real(self, *a))
+    st._master().vb.pan_fraction(0.123)
+    pump(qapp, 0.1)
+    assert len(asked) == 2                              # for all the plots without numbers, and for the one with them
+    # the same lines, colours and pixels as pyqtgraph's own painting
+    for t0, t1 in ((10.0, 20.0), (3.21, 3.27), (0.0, st.timeline.duration_s)):
+        _settled(qapp, st, t0, t1)
+        picture = QPicture()
+        painter = QPainter(picture)
+        _axis, ticks, _text = axis.generateDrawSpecs(painter)
+        painter.end()
+        want = sorted((pen.color().rgba(), round(a.x(), 6)) for pen, a, _b in ticks)
+        mine = sorted((pen.color().rgba(), round(float(x), 6)) for pen, xs in axis._grid_lines(axis.geometry().width()) for x in xs)
+        assert want and mine == want
+        new = p.widget.viewport().grab().toImage()
+        with monkeypatch.context() as m:
+            m.setattr(TimedAxis, "_grid_lines", lambda self, width: [])
+            assert p.widget.viewport().grab().toImage() != new          # (the lines are what this is about)
+            axis.style["showValues"], axis.picture = True, None         # pyqtgraph's own way, without its numbers
+            m.setattr(TimedAxis, "tickStrings", lambda self, values, scale, spacing: [None] * len(values))
+            old = p.widget.viewport().grab().toImage()
+            axis.style["showValues"], axis.picture = False, None
+        a, b = (np.frombuffer(im.constBits(), np.uint8).reshape(im.height(), im.width(), 4).astype(int) for im in (old, new))
+        off = np.abs(a - b).max(axis=2)
+        assert not off.any(), (t0, t1, int((off > 0).sum()), int(off.max()), np.unique(np.nonzero(off)[1])[:20])

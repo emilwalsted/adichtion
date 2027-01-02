@@ -102,3 +102,26 @@ def test_the_curves_follow_the_width_of_the_window(qapp, window, two_blocks):
     assert wait_until(qapp, lambda: abs(st.column_s() - w) > 1e-6 and p.detail_covers(10.0, 30.0, st.column_s()), timeout=20)
     pump(qapp, 0.2)
     assert p._column_s == pytest.approx(st.column_s()) and _ink(p).any(axis=0).all()
+
+
+def test_a_view_of_the_whole_recording_becomes_strokes_once_every_block_has_been_read(qapp, window, tmp_path):
+    """At first the block index has to do for a pixel wider than a quarter of a block; it stays until the strokes come."""
+    n = 360 * BLOCK_TICKS
+    r = SynthRecord(n, start_utc=1_700_000_000.0)
+    r.data = {0: (4000 * np.sin(np.arange(n) / 5000.0)).astype(np.int32)}
+    write_synthetic(tmp_path / "long.adicht", [SynthChannel("A", "int16", ("cmH2O", 13.34, -0.635), 10.0)], [r], tick_rate=RATE)
+    window.act_warmup.setChecked(False)
+    window.open_file_sync(str(tmp_path / "long.adicht"))
+    st, p = window.stack, window.stack.plots[0]
+    st.set_range(0.0, st.timeline.duration_s)
+    assert wait_until(qapp, lambda: p.detail_covers(*st.view_range(), st.column_s()), timeout=20)
+    assert p.level == "envelope" and p._column_s == 0.0         # joined points of the index
+    shown = []
+    real = p.set_curve
+    p.set_curve = lambda *a, **k: shown.append(a[2]) or real(*a, **k)
+    st.warmer.idle_s, st.warmer.duty = 0.0, 1.0
+    window.act_warmup.setChecked(True)
+    assert wait_until(qapp, lambda: p._column_s > 0.0, timeout=60)
+    assert shown == ["envelope"] and p.detail_covers(*st.view_range(), st.column_s())       # once, and nothing else meanwhile
+    pump(qapp, 0.3)
+    assert shown == ["envelope"]

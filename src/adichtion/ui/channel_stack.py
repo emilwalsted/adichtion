@@ -506,6 +506,7 @@ class ChannelPlot(QWidget):
         self._detail_cover: Optional[tuple[float, float]] = None
         self._detail_density = 0.0
         self._column_s = 0.0
+        self._outdated = False                  # a better curve can be had (redo_from_summaries); this one stays until it is there
         self.coarse_key: Optional[tuple[float, float, float]] = None   # (x0, x1, s per pixel) of the coarse picture on screen
         self._label_text = ""
         self._calc_text = ""
@@ -672,6 +673,7 @@ class ChannelPlot(QWidget):
         self._detail_cover = cover
         self._detail_density = density
         self._column_s = column_s
+        self._outdated = False
         if cover is not None:
             self.coarse_key = None
         with perf.quiet_span("curve.set_data"):
@@ -706,9 +708,15 @@ class ChannelPlot(QWidget):
         """Whether the decoded curve shows ``[t0, t1]`` as it should be at pixels ``column_s`` wide: it is the
         line through the samples, or was made for columns of just that width."""
         c = self._detail_cover
-        if c is None or c[0] > t0 + 1e-9 or c[1] < t1 - 1e-9:
+        if c is None or self._outdated or c[0] > t0 + 1e-9 or c[1] < t1 - 1e-9:
             return False
         return self._is_line() or abs(self._detail_density * column_s - 1.0) < 1e-6
+
+    def redo_from_summaries(self) -> bool:
+        """Every block has been summarised: an envelope that had to be made from the block index (points to join, not
+        strokes) is asked for again.  True when this plot shows one."""
+        self._outdated = self._detail_cover is not None and self.level == "envelope" and not self._column_s
+        return self._outdated
 
     def invalidate(self) -> None:
         self._detail_cover = None
@@ -927,6 +935,7 @@ class ChannelStack(QWidget):
         self._coarse_ms = 0.0                   # smoothed duration of a coarse pass (decides whether one runs with the move)
         self._axis_width = theme.PLOT_AXIS_WIDTH
         self.one_paint = OnePaint(self)
+        self._all_summarised = False            # the background sweep has been through the whole file
         self._drag_anchor: Optional[float] = None
         self._pal = theme.plot_palette()
         self.runner = JobRunner(self)
@@ -1074,6 +1083,10 @@ class ChannelStack(QWidget):
         done, total = payload
         if done >= total:
             self.warmProgress.emit(0, 0)
+            if total and not self._all_summarised:      # ((0, 0) is a sweep that gave up)
+                self._all_summarised = True
+                if any([p.redo_from_summaries() for p in self.plots]):
+                    self._schedule_render()
         else:
             self.warmProgress.emit(int(done), int(total))
 
@@ -1087,6 +1100,7 @@ class ChannelStack(QWidget):
         w.request_prefetch(channel, (max(0.0, a - reach), a), (b, min(tl.duration_s, b + reach)))
 
     def _clear_plots(self) -> None:
+        self._all_summarised = False
         self._timer.stop()
         self._axis_timer.stop()
         self._coarse_ms = 0.0
