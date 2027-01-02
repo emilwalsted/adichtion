@@ -1,5 +1,6 @@
-"""Prefetch and background warm-up in the viewer (headless Qt): it starts with a file, indexes it while the window is
-idle, can be switched off (and the choice survives), never outlives its file, and does not make the GUI thread stall."""
+"""Prefetch and background warm-up in the viewer (headless Qt), of a recording there is no memory for (with room, see
+test_from_memory.py): it starts with a file, indexes it while the window is idle, can be switched off (and the choice
+survives), never outlives its file, and does not make the GUI thread stall."""
 import time
 
 import numpy as np
@@ -10,7 +11,7 @@ from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui.warmup import channel_blocks
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 RECORDS = 1200                                     # one second and one block each, 1200 s in all: so many records that the
 TICKS = 1000                                       # whole-file view is answered from the block index and decodes nothing
@@ -44,6 +45,11 @@ def _quick_pauses(monkeypatch):
     """Tests do not wait for the production pacing: no minimum pause, so a sweep of 2400 blocks takes seconds."""
     from adichtion.ui import warmup
     monkeypatch.setattr(warmup, "MIN_PAUSE_S", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _not_in_memory(window):
+    no_room(window)
 
 
 def quick(w, duty=1.0):

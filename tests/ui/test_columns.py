@@ -4,7 +4,8 @@ import pytest
 
 from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
-from adichtion.file import SUMMARY_CELLS
+from adichtion.file import SUMMARY_CELLS, ChannelSummaries
+from adichtion.memory import Plan
 from adichtion.synth import (SynthChannel, SynthMacChannel, SynthMacRecord, SynthRecord, write_mac_document,
                              write_synthetic)
 from adichtion.ui import columns, lod
@@ -87,6 +88,7 @@ def test_every_column_shows_what_the_line_covers_there(path, channel, a, span, n
 @pytest.mark.parametrize("channel", [0, 1, 2])
 def test_strokes_from_the_summaries_differ_by_one_cell_at_most(path, channel):
     with AdichtFile(path) as f:
+        f.keep(Plan.OVERVIEWS)
         tl = Timeline(f)
         w = 8.0 * BLOCK_TICKS / SUMMARY_CELLS / RATE                            # the narrowest column made from cells
         grid = PixelGrid(w, 0.01).over(0.0, tl.duration_s)
@@ -118,9 +120,22 @@ def test_strokes_from_the_summaries_differ_by_one_cell_at_most(path, channel):
             assert lo >= min(min(reach), outer.min()) - 1e-9 and hi <= max(max(reach), outer.max()) + 1e-9, k
 
 
-def test_two_passes_agree_to_the_last_bit_where_they_overlap(path):
+@pytest.mark.parametrize("channel", [0, 1, 2])
+def test_without_the_finer_summaries_the_strokes_come_from_the_samples_a_piece_at_a_time(path, channel, monkeypatch):
+    monkeypatch.setattr(lod, "PIECE_SAMPLES", 10_000)                           # 34 columns
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        grid = PixelGrid(0.29, 0.01).over(0.0, tl.duration_s)
+        x, y, level, column = lod.detail_for_range(f, tl, channel, grid)
+        assert (level, column) == ("envelope", 0.29) and f.summary_store(0, channel).cells is None
+        same(strokes(x, y, grid), truth(f, tl, channel, grid), 1e-9 * np.nanmax(np.abs(y)))
+
+
+@pytest.mark.parametrize("plan", [Plan.EVERYTHING, Plan.ON_DEMAND], ids=lambda p: p.value)
+def test_two_passes_agree_to_the_last_bit_where_they_overlap(path, plan):
     """Nothing shimmers under a pan: the columns belong to the zoom, not to the view."""
     with AdichtFile(path) as f:
+        f.keep(plan)
         tl = Timeline(f)
         for w in (0.0031, 0.11, 0.29):
             grid = PixelGrid(w, 1.2345)
@@ -132,6 +147,7 @@ def test_two_passes_agree_to_the_last_bit_where_they_overlap(path):
 
 def test_neighbouring_strokes_meet_and_records_are_not_joined(path):
     with AdichtFile(path) as f:
+        f.keep(Plan.OVERVIEWS)
         tl = Timeline(f)
         grid = PixelGrid(0.25, 0.0).over(0.0, tl.duration_s)                    # from the cells
         for channel in range(3):
@@ -159,7 +175,7 @@ def test_few_samples_are_a_line_and_a_very_wide_view_is_the_block_index(path):
         assert (level, column) == ("envelope", 4.5)                             # every block summarised: strokes
 
 
-def test_a_job_that_is_stale_stops_between_blocks(path):
+def test_a_job_that_is_stale_stops_between_blocks(path, monkeypatch):
     with AdichtFile(path) as f:
         tl = Timeline(f)
         asked = []
@@ -168,18 +184,33 @@ def test_a_job_that_is_stale_stops_between_blocks(path):
             asked.append(1)
             return len(asked) > 2
 
+        f.keep(Plan.OVERVIEWS)
         lod.detail_for_range(f, tl, 0, PixelGrid(0.3, 0.0).over(0.0, tl.duration_s), stale=stale)
         assert f.cache_stats()[1] == 2
+        f.keep(Plan.ON_DEMAND)
+        f.clear_cache()
+        asked.clear()
+        monkeypatch.setattr(lod, "PIECE_SAMPLES", 16_000)
+        lod.detail_for_range(f, tl, 0, PixelGrid(0.3, 0.0).over(0.0, tl.duration_s), stale=stale)
+        assert f.cache_stats()[1] <= 4                                          # two pieces, and the block each of them ends in
 
 
 def test_nan_and_infinities_are_left_out():
     data = np.array([1, 2, np.nan, 4, np.inf, 6, 7, -np.inf, 9, 10], dtype=np.float32)
     grid = PixelGrid(2.0, 0.0, 0, 5)
-    k, lo, hi = columns.from_samples(lambda i, j: data[i:j], lambda v: v, 0.0, 1.0, len(data), grid)
-    assert np.isfinite(lo).all() and np.isfinite(hi).all() and 0 in k and 4 in k
-    assert columns.from_samples(lambda i, j: np.full(j - i, np.nan, np.float32), lambda v: v, 0.0, 1.0, 10, grid)[0].size == 0
-    assert columns.from_cells(np.arange(8) / 4, np.full(8, np.nan), np.full(8, np.nan), lambda v: v, grid)[0].size == 0
-    assert columns.curve([None], grid)[0].size == 0
+
+    def of(x):
+        return columns.converted(columns.from_samples(lambda i, j: x[i:j], 0, 0.0, 1.0, len(x), grid), lambda v: 2 * v)
+
+    k, lo, hi, record = of(data)
+    assert np.isfinite(lo).all() and np.isfinite(hi).all() and 0 in k and 4 in k and not record.any()
+    nothing = np.full(10, np.nan, dtype=np.float32)
+    assert of(nothing)[0].size == 0 and of(nothing[:0])[0].size == 0
+    store = ChannelSummaries([np.array([0, 10])])
+    store.put(0, nothing)
+    strokes = columns.from_cells(store, 0, 1, np.zeros(1), np.ones(1), store.cells, store.cell_count, grid)
+    assert columns.converted(strokes, lambda v: v)[0].size == 0
+    assert columns.curve(columns.NOTHING, grid)[0].size == 0 and columns.joined_up(columns.NOTHING)[0].size == 0
 
 
 def test_a_mac_document_with_a_slow_channel(tmp_path):
@@ -208,3 +239,84 @@ def test_a_block_the_file_does_not_hold_leaves_the_others_in_place(path, monkeyp
         got = lod._stored(rec, 0, 15000, 49000)
         gone = np.arange(15000, 49000) // BLOCK_TICKS == 1
         assert np.isnan(got[gone]).all() and np.array_equal(got[~gone], want[~gone])
+
+
+# -- what is in memory -----------------------------------------------------------------------------------------------
+
+def _load(f, leave=()):
+    for rec in f.records:
+        for c in range(3):
+            for b in range(rec.n_blocks(c)):
+                if (rec.index, b) not in leave:
+                    f.decode_block(rec.index, b, c, cache=False)
+
+
+WIDTHS = [0.0002, 0.00026, 0.0009, 0.004, 0.03, 0.2501, 0.3, 1.0, 4.5]       # a line, samples, both summaries
+
+
+@pytest.mark.parametrize("plan", [Plan.EVERYTHING, Plan.OVERVIEWS], ids=lambda p: p.value)
+def test_what_is_at_hand_is_drawn_without_decoding_and_just_as_the_file_gives_it(path, plan):
+    rng = np.random.default_rng(12)
+    with AdichtFile(path) as f, AdichtFile(path) as g:
+        tl = Timeline(f)
+        for doc in (f, g):
+            doc.keep(plan)
+        assert not any(lod.at_hand(g, tl, 0, PixelGrid(w, 0.0).over(10.0, 20.0)) for w in WIDTHS)
+        _load(f)
+        asked = f.thread_block_requests()
+        for w in WIDTHS:
+            for _ in range(12):
+                a = float(rng.uniform(-5, tl.duration_s))
+                grid = PixelGrid(w, 0.123).over(a, a + w * int(rng.integers(1, 900)))
+                for c in range(3):
+                    there = lod.at_hand(f, tl, c, grid)
+                    assert there == (plan is Plan.EVERYTHING or w >= 0.25)
+                    got = lod.detail_for_range(f, tl, c, grid)
+                    assert there == (f.thread_block_requests() == asked) or not len(got[0])
+                    asked = f.thread_block_requests()
+                    if w < 4:                                       # (a very wide view waits for every block: the block index until then)
+                        want = lod.detail_for_range(g, tl, c, grid)
+                        assert got[2:] == want[2:] and all(np.array_equal(a, b, equal_nan=True) for a, b in zip(got[:2], want[:2]))
+
+
+def test_a_stretch_is_at_hand_before_all_of_the_file_is(path):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        f.keep(Plan.EVERYTHING)
+        _load(f, leave=[(0, 2), (2, 1)])                            # 32 to 48 s are missing, and the last 16 s
+        end = tl.duration_s - 16.0
+        for w in WIDTHS[:-1]:
+            for a, b, there in ((0.0, 31.9, True), (0.0, 32.1, False), (47.9, 60.0, False), (48.1, end - 0.1, True), (48.1, end + 0.1, False),
+                                (40.0, 41.0, False)):
+                grid = PixelGrid(w, 0.0).over(a, b)
+                x0, x1 = grid.span                                  # the columns reach a little further than the stretch
+                if (x1 > 32.0 > b) or (x0 < 48.0 < a) or (x1 > end > b):
+                    continue
+                assert lod.at_hand(f, tl, 0, grid) == there, (w, a, b)
+                if there:
+                    asked = f.thread_block_requests()
+                    lod.detail_for_range(f, tl, 0, grid)
+                    assert f.thread_block_requests() == asked
+
+
+def test_memory_given_back_in_the_middle_of_a_curve_does_not_show(path, monkeypatch):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        grid = PixelGrid(0.3, 0.0).over(0.0, tl.duration_s)
+        f.keep(Plan.ON_DEMAND)
+        want = lod.detail_for_range(f, tl, 0, grid)
+        real = lod._not_summarised
+
+        def and_then(*a):
+            out = real(*a)
+            assert not len(out)
+            f.keep(Plan.ON_DEMAND)
+            return out
+
+        for plan in (Plan.EVERYTHING, Plan.OVERVIEWS):
+            f.keep(plan)
+            _load(f)
+            monkeypatch.setattr(lod, "_not_summarised", and_then)
+            got = lod.detail_for_range(f, tl, 0, grid)              # the cells are gone when it comes to use them: the samples instead
+            monkeypatch.setattr(lod, "_not_summarised", real)
+            assert got[2:] == want[2:] and all(np.array_equal(a, b, equal_nan=True) for a, b in zip(got[:2], want[:2]))

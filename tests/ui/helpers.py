@@ -11,6 +11,12 @@ def pump(app, seconds: float = 0.1) -> None:
     app.processEvents()
 
 
+def no_room(window) -> None:
+    """The next file is opened as on a computer without the memory for it: what the view shows is decoded as it is needed, and
+    the background decoding waits for the user to be quiet."""
+    window.stack.memory = lambda: (0, 8 << 30)
+
+
 def wait_until(app, cond, timeout: float = 10.0) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:

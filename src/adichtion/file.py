@@ -43,6 +43,7 @@ from .chartdata import ChartDataError, parse_chart_data
 from .container import AdichtContainer, AdichtFormatError
 from .decimate import minmax_envelope, upsample_like_labchart
 from .macdoc import MacDocument, decode_mac_block, is_mac_document, read_mac_document
+from .memory import Plan, SampleStore, memory_status
 from .model import ChannelInfo, ChannelRecordInfo, ChartData, Comment, RecordInfo, UnitsConversion, VideoClip
 from .qtmovie import MovieError, read_movie_timing
 from .video import movies_folder, read_videos, video_candidate_path
@@ -106,33 +107,8 @@ _FLOAT32_WHOLE = 1 << 24
 
 
 def _available_memory() -> Optional[int]:
-    """Bytes of RAM that are free right now, or None when the platform will not say."""
-    try:
-        with open("/proc/meminfo", encoding="ascii") as fh:                  # Linux
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        if os.name == "nt":                                                  # Windows
-            import ctypes
-
-            class _MemStatus(ctypes.Structure):
-                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong),
-                            ("total_phys", ctypes.c_ulonglong), ("avail_phys", ctypes.c_ulonglong),
-                            ("total_page", ctypes.c_ulonglong), ("avail_page", ctypes.c_ulonglong),
-                            ("total_virtual", ctypes.c_ulonglong), ("avail_virtual", ctypes.c_ulonglong),
-                            ("avail_ext", ctypes.c_ulonglong)]
-            st = _MemStatus()
-            st.length = ctypes.sizeof(st)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):   # type: ignore[attr-defined]
-                return int(st.avail_phys)
-            return None
-        # macOS and the rest: no portable "free" figure, so half of the installed memory stands in
-        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2
-    except (OSError, ValueError, AttributeError, ImportError):
-        return None
+    """Bytes of memory that are free right now, or None when the platform will not say."""
+    return memory_status()[0]
 
 
 def default_cache_bytes() -> int:
@@ -193,70 +169,112 @@ class _BlockCache:
                 _k, evicted = self._d.popitem(last=False)
                 self.nbytes -= evicted.nbytes
 
+    def discard(self, key: int) -> None:
+        with self._lock:
+            old = self._d.pop(key, None)
+            if old is not None:
+                self.nbytes -= old.nbytes
+
     def clear(self) -> None:
         with self._lock:
             self._d.clear()
             self.nbytes = 0
 
 
-class _ChannelSummaries:
-    """Min/max summary of every decoded block of one channel of one record, in the stored
-    (raw) values.  ``bounds`` are the sample numbers at which the blocks start (and the end of the
-    last); block ``b`` holds ``count[b]`` buckets of ``bounds[b+1]-bounds[b]`` samples divided as
-    evenly as ``minmax_envelope`` divides them, and ``cell_count[b]`` finer cells divided the same way
-    (``cell_mins``, ``cell_maxs``).  A block that was never decoded has ``have[b]`` False."""
+class ChannelSummaries:
+    """Min/max summary of every decoded block of one channel, in the stored (raw) values.
 
-    def __init__(self, bounds: np.ndarray):
-        self.bounds = bounds
-        nb = len(bounds) - 1
+    The blocks are numbered through the file, record after record: those of record ``r`` are ``first[r]`` to
+    ``first[r + 1]``, and likewise its samples ``samples[r]`` to ``samples[r + 1]``; ``bounds`` are the numbers of the samples
+    at which the blocks start (and the end of the last).  Block ``b`` held ``n[b]`` samples when it was decoded,
+    in ``count[b]`` buckets divided as evenly as ``minmax_envelope`` divides them, and in ``cell_count[b]`` finer cells
+    divided the same way (``cells``, the lows and the highs; None when there is no memory for them, :meth:`AdichtFile.keep`).
+    What a short block does not use of its rows is NaN.  A block that was never decoded has ``have[b]`` False; to be safe
+    from the thread that decodes, look at ``have`` first and take the numbers afterwards."""
+
+    def __init__(self, bounds: Sequence[np.ndarray], fine: bool = True):
+        self.first = np.cumsum([0] + [len(b) - 1 for b in bounds], dtype=np.int64)
+        self.samples = np.cumsum([0] + [int(b[-1]) for b in bounds], dtype=np.int64)
+        self.bounds = np.concatenate([s + b[:-1] for s, b in zip(self.samples, bounds)] + [self.samples[-1:]])
+        nb = int(self.first[-1])
+        self.done = 0                                      # how many blocks have been summarised
         self.have = np.zeros(nb, dtype=bool)
         self.count = np.zeros(nb, dtype=np.int32)          # buckets of the block (0: it holds no samples)
         self.cell_count = np.zeros(nb, dtype=np.int32)
-        self.n = np.zeros(nb, dtype=np.int64)              # samples the block held when it was decoded
+        self.n = np.zeros(nb, dtype=np.int64)
         # float64 holds int32 counts and float32 values exactly, whatever mix of block types a channel has
         self.mins = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
         self.maxs = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
         # float32 does too for every 16-bit count; a channel with larger counts gets float64 when the first one comes
-        self.cell_mins = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
-        self.cell_maxs = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
+        self.cells: Optional[tuple[np.ndarray, np.ndarray]] = None
+        if fine:
+            self.cells = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32), np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
         self._lock = threading.Lock()
 
-    def put(self, block: int, data: np.ndarray) -> bool:
-        """Remember the summary of ``block``; True when it is new (False: another thread got there first)."""
+    def put(self, b: int, data: np.ndarray) -> None:
+        """Remember the summary of block ``b``."""
         n = len(data)
-        with self._lock:                   # two threads decoding the same block write the same numbers
-            if self.have[block]:
-                return False
+        with self._lock:                   # two threads decoding the same block have the same numbers
+            if self.have[b]:
+                return
+            lo = hi = np.zeros(0)
+            k = min(SUMMARY_BUCKETS, n)
             if n:
-                k = min(SUMMARY_CELLS, n)
-                edges = (np.arange(k, dtype=np.int64) * n) // k
+                fine = min(SUMMARY_CELLS, n)
+                edges = (np.arange(fine, dtype=np.int64) * n) // fine
                 # fmin/fmax ignore NaN (a cell of only NaN stays NaN), as the envelope spreading does
                 lo, hi = np.fmin.reduceat(data, edges), np.fmax.reduceat(data, edges)
-                if data.dtype.kind != "f" and self.cell_mins.dtype != np.float64 \
-                        and max(-int(lo.min()), int(hi.max())) > _FLOAT32_WHOLE:
-                    self.cell_mins, self.cell_maxs = self.cell_mins.astype(np.float64), self.cell_maxs.astype(np.float64)
-                self.cell_mins[block, :k], self.cell_maxs[block, :k] = lo, hi
-                self.cell_count[block] = k
-                if k == SUMMARY_CELLS:      # the edges of the buckets are edges of cells
-                    b = SUMMARY_BUCKETS
-                    self.mins[block] = np.fmin.reduce(lo.reshape(b, -1), axis=1)
-                    self.maxs[block] = np.fmax.reduce(hi.reshape(b, -1), axis=1)
+                if fine == SUMMARY_CELLS:   # the edges of the buckets are edges of cells
+                    self.mins[b] = np.fmin.reduce(lo.reshape(k, -1), axis=1)
+                    self.maxs[b] = np.fmax.reduce(hi.reshape(k, -1), axis=1)
                 else:
-                    b = min(SUMMARY_BUCKETS, n)
-                    edges = (np.arange(b, dtype=np.int64) * n) // b
-                    self.mins[block, :b] = np.fmin.reduceat(data, edges)
-                    self.maxs[block, :b] = np.fmax.reduceat(data, edges)
-                self.count[block] = b
-                self.n[block] = n
-            self.have[block] = True        # last: a reader that sees it also sees the numbers
-        return True
+                    edges = (np.arange(k, dtype=np.int64) * n) // k
+                    self.mins[b, :k] = np.fmin.reduceat(data, edges)
+                    self.maxs[b, :k] = np.fmax.reduceat(data, edges)
+            self.mins[b, k:] = self.maxs[b, k:] = np.nan
+            if self.cells is not None:
+                self._put_cells(b, lo, hi)
+            self.count[b] = k
+            self.n[b] = n
+            self.have[b] = True            # last: a reader that sees it also sees the numbers
+            self.done += 1
+
+    def _put_cells(self, b: int, lo: np.ndarray, hi: np.ndarray) -> None:
+        lows, highs = self.cells
+        k = len(lo)
+        if k and lo.dtype.kind != "f" and lows.dtype != np.float64 and max(-int(lo.min()), int(hi.max())) > _FLOAT32_WHOLE:
+            lows, highs = self.cells = lows.astype(np.float64), highs.astype(np.float64)
+        lows[b, :k], highs[b, :k] = lo, hi
+        lows[b, k:] = highs[b, k:] = np.nan
+        self.cell_count[b] = k
+
+    def drop_cells(self) -> None:
+        with self._lock:
+            self.cells = None
+
+    def record(self, r: int) -> "RecordSummaries":
+        return RecordSummaries(self, r)
+
+
+class RecordSummaries:
+    """The part of a :class:`ChannelSummaries` that belongs to one record: the same arrays, its blocks and samples counted
+    from its own start."""
+
+    def __init__(self, of: ChannelSummaries, r: int):
+        rows = slice(int(of.first[r]), int(of.first[r + 1]))
+        self.bounds = np.append(of.bounds[rows], of.samples[r + 1]) - of.samples[r]
+        self.have, self.count, self.cell_count, self.n = of.have[rows], of.count[rows], of.cell_count[rows], of.n[rows]
+        self.mins, self.maxs = of.mins[rows], of.maxs[rows]
+        cells = of.cells
+        self.cells = None if cells is None else (cells[0][rows], cells[1][rows])
 
     def spread(self, blocks: np.ndarray, fine: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """``(begin, end, min, max)`` of the buckets (``fine``: the cells) of ``blocks``, in order, where a bucket begins
-        and ends counted in samples of the record.  The blocks must have been decoded."""
-        k, mins, maxs = (SUMMARY_CELLS, self.cell_mins, self.cell_maxs) if fine else (SUMMARY_BUCKETS, self.mins, self.maxs)
-        cnt = (self.cell_count if fine else self.count)[blocks].astype(np.int64)[:, None]
-        j = np.arange(k + 1, dtype=np.int64)[None, :]
+        """``(begin, end, min, max)`` of the buckets (``fine``: the cells, where they are kept) of ``blocks``, in order, where
+        a bucket begins and ends counted in samples of the record.  The blocks must have been decoded."""
+        cells = self.cells if fine else None
+        mins, maxs = (self.mins, self.maxs) if cells is None else cells
+        cnt = (self.count if cells is None else self.cell_count)[blocks].astype(np.int64)[:, None]
+        j = np.arange(mins.shape[1] + 1, dtype=np.int64)[None, :]
         edges = self.bounds[blocks][:, None] + (j * self.n[blocks][:, None]) // np.maximum(cnt, 1)
         valid = j[:, :-1] < cnt
         return edges[:, :-1][valid], edges[:, 1:][valid], mins[blocks][valid], maxs[blocks][valid]
@@ -382,9 +400,10 @@ class AdichtFile:
             self._open_adicht(zero_copy)
         self._cache = _BlockCache(cache_bytes, cache_blocks)
         self._tls = threading.local()   # per thread: how many blocks it has asked for (see :meth:`thread_block_requests`)
-        self._summaries: dict[tuple[int, int], _ChannelSummaries] = {}
+        self._summaries: dict[int, ChannelSummaries] = {}       # per channel, of the blocks decoded so far
         self._summaries_lock = threading.Lock()
-        self._n_summarised = 0          # blocks that have a summary, all channels and records (kept in step with the stores)
+        self.plan = Plan.ON_DEMAND      # what is kept of the decoded blocks (:meth:`keep`)
+        self._held: Optional[SampleStore] = None    # ... their samples, with Plan.EVERYTHING
         self._range_override: dict[int, float] = {}
         self.records: list[Record] = [Record(self, r) for r in self.chart.records]
 
@@ -445,9 +464,13 @@ class AdichtFile:
         counters last reset by :meth:`clear_cache`); a miss is one block decoded."""
         return self._cache.hits, self._cache.misses
 
-    def summarised_blocks(self) -> int:
-        """How many blocks have a min/max summary so far (O(1); a background warm-up reports its progress from it)."""
-        return self._n_summarised
+    def summarised_blocks(self, channel: Optional[int] = None) -> int:
+        """How many blocks have a min/max summary so far, of one channel or of all of them (no walk over the blocks)."""
+        if channel is not None:
+            store = self._summaries.get(channel)
+            return store.done if store is not None else 0
+        with self._summaries_lock:
+            return sum(store.done for store in self._summaries.values())
 
     def thread_block_requests(self) -> int:
         """How many blocks the CALLING thread has asked :meth:`decode_block` for so far; the difference over a
@@ -464,7 +487,8 @@ class AdichtFile:
         self._envelope_gen += 1
         with self._summaries_lock:
             self._summaries.clear()
-            self._n_summarised = 0
+        if self._held is not None:
+            self._held = SampleStore(self.index.sample_bounds)
         if reset_counters:
             self._cache.hits = self._cache.misses = 0
 
@@ -477,6 +501,7 @@ class AdichtFile:
         self._envelopes.clear()
         self._tables.clear()
         self._summaries.clear()
+        self._held = None
         if self._container is not None:
             self._container.close()
 
@@ -654,20 +679,29 @@ class AdichtFile:
 
         ``cache=False`` decodes a block that is not cached yet without keeping it: the summary is
         left, the block cache (and what the user's view has in it) is not disturbed.  A background
-        warm-up of a file bigger than the cache would otherwise push out the blocks being looked at."""
+        warm-up of a file bigger than the cache would otherwise push out the blocks being looked at.
+        While the whole recording is being kept (:meth:`keep`) every block that is decoded goes there instead."""
+        held = self._held
+        if held is not None:
+            data = held.block(record, block, channel)
+            if data is not None:
+                return data.astype(np.float32 if data.dtype.kind == "f" else np.int32)      # the caller's own, as from the decoder
         self._tls.n = getattr(self._tls, "n", 0) + 1
         if self.mac is not None:
             mb = self.index.get(record, block, channel)
-            if mb is None:
-                return np.zeros(0, dtype=np.int32)
+            if mb is None:                  # a block the document does not hold
+                return self._no_samples(record, block, channel)
             key = mb.key
         else:
             sb = self.index.get(record, block, channel)
             if sb is None:                  # a slot this record does not store
-                return np.zeros(0, dtype=np.int32)
+                return self._no_samples(record, block, channel)
             key = sb.index
         hit = self._cache.get(key)
         if hit is not None:
+            self._remember_summary(record, block, channel, hit)         # (there already, unless the plan has changed since)
+            if held is not None and self._hold(held, record, block, channel, hit):
+                self._cache.discard(key)    # once is enough
             return hit
         if self.zero_copy:
             self._check_not_truncated()
@@ -676,32 +710,101 @@ class AdichtFile:
         else:
             data = decode_subblock(self._body(sb), sb)
         self._remember_summary(record, block, channel, data)
-        if cache:
+        if not (held is not None and self._hold(held, record, block, channel, data)) and cache:
             self._cache.put(key, data)
         return data
 
-    def _remember_summary(self, record: int, block: int, channel: int, data: np.ndarray) -> None:
-        store = self.summary_store(record, channel, create=True)
-        if store is not None and not store.have[block] and store.put(block, data):
-            with self._summaries_lock:
-                self._n_summarised += 1
+    def _no_samples(self, record: int, block: int, channel: int) -> np.ndarray:
+        """What a block that the file does not hold decodes to.  Where there should have been one, that is remembered like
+        any other: there is nothing to wait for."""
+        data = np.zeros(0, dtype=np.int32)
+        self._remember_summary(record, block, channel, data)
+        if self._held is not None and self.index.has_data(channel):
+            self._held.put(record, block, channel, data)
+        return data
 
-    def summary_store(self, record: int, channel: int, create: bool = False) -> Optional[_ChannelSummaries]:
-        """The min/max summaries of the blocks of ``channel`` in ``record`` that have been decoded
-        so far (None when there are none yet and ``create`` is False, or when the channel stores no
-        samples).  They live as long as the file is open and do not count against the block cache."""
-        key = (record, channel)
-        store = self._summaries.get(key)
-        if store is not None or not create:
-            return store
-        cr = self.channel_record(record, channel)
-        if cr is None or cr.dtype == "none" or not self.index.has_data(channel):
-            return None
+    def _hold(self, held: SampleStore, record: int, block: int, channel: int, data: np.ndarray) -> bool:
+        try:
+            return held.put(record, block, channel, data)
+        except MemoryError:                 # less room than the system said: the samples are read on demand after all
+            self.keep(Plan.OVERVIEWS)
+            return False
+
+    def _remember_summary(self, record: int, block: int, channel: int, data: np.ndarray) -> None:
+        store = self.summaries(channel)
+        if store is not None:
+            b = int(store.first[record]) + block
+            if store.first[record] <= b < store.first[record + 1] and not store.have[b]:
+                store.put(b, data)
+
+    # -- the recording in memory --------------------------------------------------------------------------
+    def memory_needed(self) -> tuple[int, int]:
+        """``(samples, overviews)``: how many bytes every sample of the recording takes in memory, and how many the min/max
+        summaries of all its blocks."""
+        samples = blocks = 0
+        for c in range(self.n_channels):
+            size = 4 if self.index.channel_dtype(c) == "float32" else 2
+            for rec in self.records:
+                if rec.has_data(c):
+                    samples += size * rec.n_samples(c)
+                    blocks += rec.n_blocks(c)
+        return samples, blocks * (2 * 4 * SUMMARY_CELLS + 2 * 8 * SUMMARY_BUCKETS)
+
+    def keep(self, plan: Plan) -> None:
+        """What is kept in memory of the blocks that are decoded from now on (:class:`~adichtion.memory.Plan`; the block
+        cache is there whatever the plan).  The call decodes nothing.  What the new plan has no room for is let go at once,
+        and what it wants and is not there comes with the next decoding of the block (:meth:`is_kept`)."""
+        old, self.plan = self.plan, plan
+        self._held = (self._held or SampleStore(self.index.sample_bounds)) if plan is Plan.EVERYTHING else None
         with self._summaries_lock:
-            store = self._summaries.get(key)
+            if plan is Plan.ON_DEMAND:
+                for store in self._summaries.values():
+                    store.drop_cells()
+            elif old is Plan.ON_DEMAND:     # the summaries on hand have no cells: they are made again
+                self._summaries.clear()
+
+    def held(self, record: int, channel: int, first: int, last: int) -> Optional[np.ndarray]:
+        """The stored samples ``[first, last)`` of ``channel`` in ``record`` straight from memory (int16 or int32 counts, or
+        float32; a read-only view, no copy), or None when not all of them are there.  Nothing is decoded."""
+        held = self._held
+        return held.view(record, channel, first, last) if held is not None else None
+
+    def held_blocks(self, channel: int) -> int:
+        """How many blocks of ``channel`` have their samples in memory (:meth:`held`)."""
+        held = self._held
+        return held.held_blocks(channel) if held is not None else 0
+
+    def is_kept(self, record: int, block: int, channel: int) -> bool:
+        """Whether everything the plan keeps of a block is there, so that it need not be decoded for it."""
+        store, held = self._summaries.get(channel), self._held
+        return (store is not None and bool(store.have[store.first[record] + block])
+                and (held is None or held.has_seen(record, block, channel)))
+
+    def kept_blocks(self) -> int:
+        """How many blocks there are for which :meth:`is_kept` is true."""
+        held = self._held
+        return self.summarised_blocks() if held is None else held.seen_blocks
+
+    def summaries(self, channel: int) -> Optional[ChannelSummaries]:
+        """The min/max summaries of the blocks of ``channel``, filled in as they are decoded (None for a channel without
+        samples).  They live as long as the file is open and do not count against the block cache."""
+        store = self._summaries.get(channel)
+        if store is not None or not self.has_data(channel):
+            return store
+        with self._summaries_lock:
+            store = self._summaries.get(channel)
             if store is None:
-                store = self._summaries[key] = _ChannelSummaries(self.index.sample_bounds(record, channel))
+                bounds = [self.index.sample_bounds(r, channel) if rec.has_data(channel) else np.zeros(1, dtype=np.int64)
+                          for r, rec in enumerate(self.records)]
+                store = self._summaries[channel] = ChannelSummaries(bounds, self.plan is not Plan.ON_DEMAND)
         return store
+
+    def summary_store(self, record: int, channel: int) -> Optional[RecordSummaries]:
+        """The summaries of one record, or None while none of its blocks has been decoded."""
+        store = self._summaries.get(channel)
+        if store is None or not store.have[store.first[record]:store.first[record + 1]].any():
+            return None
+        return store.record(record)
 
     # -- consistency checks (for tests and the "verify" command) ----------------------
     def walk_subblocks(self) -> list[SubBlock]:
@@ -972,6 +1075,9 @@ class Record:
 
     def _read_samples(self, channel: int, s0: int, s1: int) -> np.ndarray:
         """Stored values of samples ``[s0, s1)``."""
+        held = self.file.held(self.index, channel, s0, s1)
+        if held is not None:
+            return held.astype(np.float32 if held.dtype.kind == "f" else np.int32)
         out: list[np.ndarray] = []
         bounds = self.file.index.sample_bounds(self.index, channel)     # the samples of the channel's own blocks
         n_blocks = len(bounds) - 1

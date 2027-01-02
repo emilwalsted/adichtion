@@ -1,21 +1,23 @@
 """Background decoding while the user looks at the data.  Qt-free.
 
-Two low-priority jobs share one worker thread (a :class:`~adichtion.ui.workers.JobRunner` of their own, so
-they never queue in front of a render):
+One worker thread (a :class:`~adichtion.ui.workers.JobRunner` of its own, so it never queues in front of a render) goes through
+the recording, the blocks nearest the view first, those of the visible channels before the others.  How much it leaves in
+memory is a plan (:class:`~adichtion.memory.Plan`), made from the size of the recording and the memory that is free:
 
-* **Prefetch.**  After a detail pass the blocks just before and after the decoded range are decoded (and
-  cached), so a pan or a zoom out lands on a warm cache.  :meth:`Warmer.request_prefetch` replaces the
-  request of a channel; the newest view wins.
-* **Warm-up.**  The rest of the file is walked in a low-priority sweep, visible channels first and, within
-  a channel, the blocks nearest the last view first, leaving the min/max summaries
-  (``AdichtFile.summary_store``) that make the first full-file view and the first zoom out quick.  A warm-up
-  block is decoded with ``cache=False``: only its summary is kept, so a file bigger than the block cache does
-  not push out what the view is using.
+* **Everything.**  The samples stay, and every curve can be made from them the moment the view moves.  Until they are there
+  a scroll depends on the decoding, so the loading goes on while the user moves the view, with at most half a core
+  (``MOVING_DUTY``).
+* **Overviews.**  Too large for that: each block leaves its min/max summaries (``AdichtFile.summary_store``), which the wide views are
+  made from, and the samples of the close ones are decoded as they are needed.
+* **On demand.**  Not even the fine half of the summaries fits: the small one alone.
 
-Both jobs yield to the user.  :class:`Activity` is touched by every interaction and every render; a job
-waits until it has been quiet for ``IDLE_S`` (prefetch: the shorter ``PREFETCH_IDLE_S``) before it decodes
-the next block, and sleeps after each block so it uses at most ``DUTY`` of one core (the GUI thread and the
-worker share the GIL, so a job that never paused would itself cause the stalls it is meant to avoid).
+With the last two the sweep waits until the user has been quiet for ``IDLE_S``, and the blocks just outside the view are decoded ahead
+(**prefetch**, :meth:`Warmer.request_prefetch`): a pan or a zoom out then lands on a warm block cache.  The sweep's own blocks
+are not cached (``cache=False``), so a file bigger than the cache does not push out what the view is using.
+
+The memory is looked at again every ``MEMORY_LOOK_S``.  When it has become short the recording gives back its samples, and the
+next time the fine summaries too; it does not take them again before the file is opened again or the sweep is switched on anew.
+
 Everything stops at once when the job is stale (a new file, closing) or the warmer is cancelled.
 """
 from __future__ import annotations
@@ -30,16 +32,20 @@ import numpy as np
 
 from .. import perf
 from ..file import AdichtFile
+from ..memory import Plan, choose, memory_status, short_of_memory
 from .timeline import Timeline
 
-IDLE_S = 0.4                    # warm-up decodes only after this long without a move, a click or a render
+IDLE_S = 0.4                    # the user is at rest after this long without a move, a click or a render
 PREFETCH_IDLE_S = 0.12          # the neighbours of the view are wanted sooner
-DUTY = 0.3                      # at most this share of one core, averaged over a block and its pause
+DUTY = 1.0                      # at most this share of one core while the user is at rest ...
+MOVING_DUTY = 0.5               # ... and while not, where the loading goes on then (the GUI thread and the worker share the GIL)
 MAX_PAUSE_S = 0.25
-MIN_PAUSE_S = 0.002             # always hands the GIL over, even after a very short block
+MIN_PAUSE_S = 0.002             # the pauses are saved up to at least this: a shorter sleep is not kept to
 PREFETCH_SPAN = 0.5             # screen widths decoded on each side of the range a detail pass decoded
 PREFETCH_MAX_BLOCKS = 32        # per side and channel
 PROGRESS_INTERVAL_S = 0.25
+MEMORY_LOOK_S = 2.0             # how often to look at the memory that is free ...
+LOADING_LOOK_S = 0.25           # ... and how often while the recording is being loaded
 MAX_FAILURES = 5                # a file that keeps failing to decode is left alone
 POLL_S = 0.02                   # how often a waiting job looks at the activity and at stale()
 IDLE_POLL_S = 0.25              # how often an idle job looks for new work
@@ -94,13 +100,15 @@ class Warmer:
     :class:`~adichtion.ui.workers.JobRunner`; everything else is called from the GUI thread."""
 
     def __init__(self, f: AdichtFile, tl: Timeline, activity: Optional[Activity] = None, warm: bool = True,
-                 idle_s: float = IDLE_S, prefetch_idle_s: float = PREFETCH_IDLE_S, duty: float = DUTY):
+                 idle_s: float = IDLE_S, prefetch_idle_s: float = PREFETCH_IDLE_S, duty: float = DUTY,
+                 memory: Callable[[], tuple[Optional[int], Optional[int]]] = memory_status):
         self.f = f
         self.tl = tl
         self.activity = activity if activity is not None else Activity()
         self.idle_s = idle_s
         self.prefetch_idle_s = prefetch_idle_s
         self.duty = min(1.0, max(0.01, duty))
+        self.memory = memory                          # () -> (free, installed) bytes
         self.channels = [c for c in range(f.n_channels) if f.has_data(c)]
         self.decoded = 0                              # blocks decoded by this warmer (both jobs)
         self._warm = bool(warm)
@@ -109,7 +117,11 @@ class Warmer:
         self._wake = threading.Event()
         self._cancelled = False
         self._failures = 0
-        self._finished = False
+        self._owed_s = 0.0                            # pauses not taken yet
+        self._planned_for: Optional[bool] = None      # whether the sweep was on when the plan was made
+        self._look_at = 0.0                           # when to look at the memory again (monotonic)
+        self._complete = False                        # the sweep has been through the file, as it was ordered last
+        self._finished = False                        # ... and there is nothing left of it
         self._requests: dict[int, tuple[tuple[float, float], tuple[float, float]]] = {}   # channel -> (before, after)
         self._queue: dict[int, deque] = {}            # worker only: what is left of each channel's request
         self._view: Optional[tuple[float, list[int]]] = None
@@ -155,35 +167,36 @@ class Warmer:
 
     # -- progress ------------------------------------------------------------------------------------------
     def progress(self) -> tuple[int, int]:
-        """``(blocks with a summary, blocks of every channel with data)``: the truth, whoever decoded them, and O(1)
-        (the file counts its summaries as they are made)."""
+        """``(blocks that are kept as the plan says, blocks of every channel with data)``: the truth, whoever decoded them,
+        and without a walk over them (the file counts as it goes)."""
         if self._total is None:
             self._total = sum(len(self._blocks(c)) for c in self.channels)
-        return min(self.f.summarised_blocks(), self._total), self._total
+        return min(self.f.kept_blocks(), self._total), self._total
 
     # -- the job (worker thread) --------------------------------------------------------------------------
     def run(self, stale, report=None) -> int:
         """Decode until stale or cancelled; returns the number of blocks decoded.  Posts ``(done, total)`` through
         ``report`` now and then while warming (and once more when the sweep is complete)."""
         last_report = 0.0
-        complete = False
         while not self._stopped(stale):
+            self._mind_memory()
+            loading = self._warm and self.f.plan is Plan.EVERYTHING     # it goes on while the user moves the view
             if self._has_prefetch():
-                if self._wait_quiet(stale, self.prefetch_idle_s) is False:
+                if not loading and self._wait_quiet(stale, self.prefetch_idle_s) is False:
                     break
                 item = self._pop_prefetch()
                 if item is not None:
                     self._decode(*item, cache=True, kind="prefetch")
                 continue
-            if self._warm and not complete:
-                quiet = self._wait_quiet(stale, self.idle_s, self._has_prefetch)    # before looking for the next block too:
-                if quiet is False:                                                    # re-ordering the sweep is work as well
+            if self._warm and not self._complete:
+                quiet = loading or self._wait_quiet(stale, self.idle_s, self._has_prefetch)     # before looking for the next block
+                if quiet is False:                                     # too: re-ordering the sweep is work as well
                     break
                 if quiet is None:
                     continue                                       # a prefetch request came in: it goes first
                 item = self._next_warm()
                 if item is None:
-                    complete = True
+                    self._complete = True
                     done, total = self.progress()
                     self._finished = done >= total        # nothing left to sweep: a later move needs no second look
                     if report is not None:
@@ -197,12 +210,40 @@ class Warmer:
                 continue
             self._wake.wait(IDLE_POLL_S)
             self._wake.clear()
-            if complete and not self._finished:
+            if self._complete and not self._finished:
                 with self._lock:
-                    complete = not self._order_dirty      # the user went somewhere else: sweep again from there
+                    self._complete = not self._order_dirty      # the user went somewhere else: sweep again from there
         if report is not None and self._failures >= MAX_FAILURES:
             report((0, 0))                        # the sweep gave up: the status bar must not keep the last percentage
         return self.decoded
+
+    def _mind_memory(self) -> None:
+        """Make the plan, when the job begins and when the sweep is switched on or off, and give memory back, one step at a
+        time, when it has become short."""
+        now = time.monotonic()
+        if self._planned_for is self._warm and (now < self._look_at or self.f.plan is Plan.ON_DEMAND):
+            return
+        with self._step:                                    # (the file may be closed once the job has been cancelled)
+            if self._cancelled:
+                return
+            free, installed = self.memory()
+            if self._planned_for is not self._warm:
+                samples, overviews = self.f.memory_needed()
+                plan = choose(samples, overviews, free, installed)
+                if plan is Plan.EVERYTHING and not self._warm:      # nothing goes to fetch the rest of it
+                    plan = Plan.OVERVIEWS
+                self._planned_for = self._warm
+                self._order, self._complete, self._finished = None, False, False      # from the beginning: what is kept has changed
+                perf.event("memory.plan", everything=int(plan is Plan.EVERYTHING), overviews=int(plan is Plan.OVERVIEWS),
+                           samples_mb=samples / 1e6, overviews_mb=overviews / 1e6, free_mb=(free or 0) / 1e6)
+            elif short_of_memory(free, installed):
+                plan = Plan.OVERVIEWS if self.f.plan is Plan.EVERYTHING else Plan.ON_DEMAND
+                perf.event("memory.given_back", free_mb=(free or 0) / 1e6)
+            else:
+                plan = self.f.plan
+            if plan is not self.f.plan:
+                self.f.keep(plan)
+        self._look_at = now + (MEMORY_LOOK_S if self._complete else LOADING_LOOK_S)
 
     def _stopped(self, stale) -> bool:
         return self._cancelled or self._failures >= MAX_FAILURES or bool(stale())
@@ -259,7 +300,7 @@ class Warmer:
         return None
 
     def _next_warm(self) -> Optional[tuple[int, int, int]]:
-        """The next block the sweep still has to decode, or None when the whole file has its summaries."""
+        """The next block the sweep still has to decode, or None when it has been through the whole file."""
         with self._lock:
             dirty, view = self._order_dirty, self._view
             self._order_dirty = False
@@ -271,37 +312,31 @@ class Warmer:
             self._pos += 1
             blocks = self._blocks(channel)
             record, block = int(blocks.record[i]), int(blocks.block[i])
-            store = self.f.summary_store(record, channel)
-            if store is not None and store.have[block]:
-                continue                                    # the view (or a prefetch) decoded it already
-            return channel, record, block
+            if not self.f.is_kept(record, block, channel):      # (the view or a prefetch may have decoded it already)
+                return channel, record, block
         return None
 
     def _build_order(self, view: Optional[tuple[float, list[int]]]) -> None:
-        """Visible channels first (in the order given), then the others; within a channel the blocks nearest the view's
-        centre first.  Only what the sweep has not passed yet is ordered again (all of it the first time), so a
-        re-order after a move costs in proportion to the work left, not to the size of the file."""
-        centre, shown = view if view is not None else (0.0, [])
+        """The blocks of the visible channels first, then those of the others; within each group the ones nearest the view's
+        centre first, whatever the channel.  Only what the sweep has not passed yet is ordered again (all of it the first
+        time), so a re-order after a move costs in proportion to the work left, not to the size of the file."""
+        centre, shown = view if view is not None else (0.0, self.channels)
+        rank = shown + [c for c in self.channels if c not in shown]
         if self._order is None:
-            parts = [(c, np.arange(len(self._blocks(c)), dtype=np.int64)) for c in self.channels]
+            left = {c: np.arange(len(self._blocks(c)), dtype=np.int64) for c in rank}
         else:
             chans, idx = self._order
             chans, idx = chans[self._pos:], idx[self._pos:]
-            parts = [(c, idx[chans == c]) for c in self.channels]
-        rank = shown + [c for c in self.channels if c not in shown]
-        by_channel = dict(parts)
-        chan_parts, idx_parts = [], []
-        for c in rank:
-            idx = by_channel.get(c)
-            if idx is None or not len(idx):
-                continue
-            blocks = self._blocks(c)
-            mid = 0.5 * (blocks.start[idx] + blocks.stop[idx])
-            chan_parts.append(np.full(len(idx), c, dtype=np.int64))
-            idx_parts.append(idx[np.argsort(np.abs(mid - centre), kind="stable")])
-        self._order = (np.concatenate(chan_parts), np.concatenate(idx_parts)) if idx_parts else \
-            (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+            left = {c: idx[chans == c] for c in rank}
         self._pos = 0
+        if not rank:
+            self._order = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+            return
+        chans = np.concatenate([np.full(len(left[c]), c, dtype=np.int64) for c in rank])
+        idx = np.concatenate([left[c] for c in rank])
+        mid = np.concatenate([0.5 * (self._blocks(c).start[left[c]] + self._blocks(c).stop[left[c]]) for c in rank])
+        by = np.lexsort((np.abs(mid - centre), ~np.isin(chans, shown)))         # (stable: the channels in order where two are as near)
+        self._order = chans[by], idx[by]
 
     def _decode(self, channel: int, record: int, block: int, cache: bool, kind: str) -> None:
         started = time.perf_counter()
@@ -316,5 +351,9 @@ class Warmer:
                 return
         took = time.perf_counter() - started
         perf.count(f"{kind}.block")
-        # a pause in proportion to the work: at most `duty` of one core, and always a hand-over of the GIL
-        time.sleep(min(MAX_PAUSE_S, max(MIN_PAUSE_S, took * (1.0 - self.duty) / self.duty)))
+        # a pause in proportion to the work
+        duty = self.duty if self.activity.quiet_for(self.idle_s) else min(self.duty, MOVING_DUTY)
+        self._owed_s += took * (1.0 - duty) / duty
+        if self._owed_s > 0.0 and self._owed_s >= MIN_PAUSE_S:
+            time.sleep(min(MAX_PAUSE_S, self._owed_s))
+            self._owed_s = 0.0

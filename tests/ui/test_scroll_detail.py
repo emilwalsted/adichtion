@@ -9,7 +9,7 @@ import pytest
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui import channel_stack
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 RATE = 1000
 TICKS = 20 * BLOCK_TICKS                            # one record of 320 s: twenty storage blocks of 16 s
@@ -28,7 +28,9 @@ def long_doc(tmp_path_factory):
 
 
 def _open(qapp, window, path, t0, t1):
-    """The file open, its background decoding off (the tests decide what has been decoded) and ``[t0, t1]`` decoded."""
+    """The file open and not in memory, its background decoding off (the tests decide what has been decoded) and
+    ``[t0, t1]`` decoded."""
+    no_room(window)
     window.open_file_sync(path)
     st = window.stack
     window.act_warmup.setChecked(False)
@@ -40,9 +42,10 @@ def _open(qapp, window, path, t0, t1):
     return st
 
 
-def _payload(c, a, b, n=4000, value=0.0):
-    x = np.linspace(a, b, n)
-    return channel_stack.Detail(c, a, b, x, np.full(n, value), "envelope", n / (b - a), 0.0, False)
+def _payload(st, c, a, b, value=0.0, zoomed=1.0):
+    """A curve as the worker hands it in, made for the present zoom (or for one ``zoomed`` times closer)."""
+    n = 4000
+    return channel_stack.Detail(c, a, b, np.linspace(a, b, n), np.full(n, value), "envelope", zoomed / st.column_s(), 0.0, False)
 
 
 def test_a_pan_past_the_decoded_curve_keeps_it_and_draws_only_the_strip(qapp, window, long_doc, monkeypatch):
@@ -183,22 +186,22 @@ def test_a_curve_that_arrives_mid_move_waits_for_the_next_move(qapp, window, lon
     st._master().vb.pan_fraction(0.01)              # the view is moving (the debounce is running)
     assert st._timer.isActive()
     cover = p._detail_cover
-    st._on_progress(st._render_job, "render", _payload(c, 90.0, 140.0))
+    st._on_progress(st._render_job, "render", _payload(st, c, 90.0, 140.0))
     assert p._detail_cover == cover and c in st._held               # kept, not drawn between two moves
     st._master().vb.pan_fraction(0.01)
     assert p._detail_cover == (90.0, 140.0) and not st._held        # on screen in the turn of the move
     # and when no move follows, the pass after the last one shows it
     st._master().vb.pan_fraction(0.01)
-    st._on_progress(st._render_job, "render", _payload(c, 80.0, 150.0))
+    st._on_progress(st._render_job, "render", _payload(st, c, 80.0, 150.0))
     assert p._detail_cover == (90.0, 140.0)
     assert wait_until(qapp, lambda: p._detail_cover == (80.0, 150.0), timeout=5)
     # a view at rest takes it at once
     assert not st._timer.isActive()
-    st._on_progress(st._render_job, "render", _payload(c, 70.0, 160.0))
+    st._on_progress(st._render_job, "render", _payload(st, c, 70.0, 160.0))
     assert p._detail_cover == (70.0, 160.0)
     # a file change forgets what was held
     st._master().vb.pan_fraction(0.01)
-    st._on_progress(st._render_job, "render", _payload(c, 60.0, 170.0))
+    st._on_progress(st._render_job, "render", _payload(st, c, 60.0, 170.0))
     assert st._held
     st.set_file(None)
     assert not st._held
@@ -211,16 +214,29 @@ def test_a_late_curve_is_shown_when_it_shows_more_of_the_view_than_what_is_there
     st.runner.submit = lambda *a, **k: 0            # only the curves this test hands in
     st.set_range(200.0, 220.0)                      # a jump: the quick picture of the whole view, no decoded curve
     assert p._detail_cover is None and p.level == "coarse"
-    st._show_result(_payload(c, 150.0, 195.0), fit=False)           # misses the view altogether: dropped
+    st._show_result(_payload(st, c, 150.0, 195.0), fit=False)           # misses the view altogether: dropped
     assert p._detail_cover is None
-    st._show_result(_payload(c, 190.0, 212.0), fit=False)           # 12 of the 20 s: better than nothing decoded
+    st._show_result(_payload(st, c, 190.0, 212.0), fit=False)           # 12 of the 20 s: better than nothing decoded
     assert p._detail_cover == (190.0, 212.0)
     ex = p._edge_x[np.isfinite(p._edge_x)]
     assert len(ex) and ex.min() >= 212.0 - 1e-6 and ex.max() <= 220.0 + 1e-6      # the rest drawn the quick way
-    st._show_result(_payload(c, 185.0, 210.0), fit=False)           # 10 s: less than what is on screen
+    st._show_result(_payload(st, c, 185.0, 210.0), fit=False)           # 10 s: less than what is on screen
     assert p._detail_cover == (190.0, 212.0)
-    st._show_result(_payload(c, 195.0, 225.0), fit=False)           # the whole view
+    st._show_result(_payload(st, c, 195.0, 225.0), fit=False)           # the whole view
     assert p._detail_cover == (195.0, 225.0) and len(p._edge_x) == 0
+
+
+def test_a_late_curve_does_not_take_the_place_of_a_better_one(qapp, window, long_doc):
+    st = _open(qapp, window, long_doc, 100.0, 120.0)
+    c = st.visible_channels[0]
+    p = st.plots[c]
+    assert p._detail_cover == pytest.approx((95.0, 125.0))
+    st._show_result(_payload(st, c, 97.0, 123.0), fit=False)        # covers the view, and no more than the one that is there
+    st._show_result(_payload(st, c, 80.0, 140.0, zoomed=1.5), fit=False)        # made for the zoom before
+    st._show_result(_payload(st, c, 101.0, 140.0), fit=False)       # leaves a part of the view bare
+    assert p._detail_cover == pytest.approx((95.0, 125.0)) and not len(p._edge_x)
+    st._show_result(_payload(st, c, 97.0, 135.0), fit=False)        # reaches further ahead
+    assert p._detail_cover == (97.0, 135.0)
 
 
 def test_the_auto_zoom_fits_when_the_move_is_over_not_during_it(qapp, window, long_doc):
@@ -231,9 +247,9 @@ def test_the_auto_zoom_fits_when_the_move_is_over_not_during_it(qapp, window, lo
     pump(qapp, 0.2)
     y = p.vb.viewRange()[1]
     st.runner.submit = lambda *a, **k: 0
-    st._show_result(_payload(c, 90.0, 140.0, value=1e6), fit=False)   # a curve arriving while the view moves
+    st._show_result(_payload(st, c, 90.0, 140.0, value=1e6), fit=False)   # a curve arriving while the view moves
     assert p.vb.viewRange()[1] == y
-    st._show_result(_payload(c, 90.0, 140.0, value=1e6), fit=True)    # ...and one at rest
+    st._show_result(_payload(st, c, 85.0, 145.0, value=1e6), fit=True)    # ...and one at rest
     lo, hi = p.vb.viewRange()[1]
     assert lo < 1e6 < hi and (lo, hi) != tuple(y)
 
@@ -243,7 +259,7 @@ def test_the_visible_y_range_counts_the_strip(qapp, window, long_doc):
     c = st.visible_channels[0]
     p = st.plots[c]
     st.runner.submit = lambda *a, **k: 0
-    st._show_result(_payload(c, 95.0, 125.0, value=5.0), fit=False)
+    st._show_result(_payload(st, c, 94.0, 125.0, value=5.0), fit=False)
     st.set_range(110.0, 130.0)
     lo, hi = p.visible_y_range()
     ey = p._edge_y[np.isfinite(p._edge_y)]

@@ -1,4 +1,6 @@
-"""Background prefetch and warm-up (``adichtion.ui.warmup``, ``AdichtFile.decode_block(cache=False)``).  Qt-free."""
+"""Background prefetch and warm-up (``adichtion.ui.warmup``, ``AdichtFile.decode_block(cache=False)``).  Qt-free.
+
+Here with a computer that has room for the summaries but not for the samples; ``test_memory.py`` has the other two."""
 import threading
 import time
 
@@ -7,6 +9,7 @@ import pytest
 
 from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
+from adichtion.memory import Plan
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui.timeline import Timeline
 from adichtion.ui.warmup import MAX_FAILURES, Activity, Warmer, channel_blocks
@@ -33,13 +36,14 @@ def path(tmp_path_factory):
 @pytest.fixture
 def f(path):
     with AdichtFile(path) as f:
+        f.keep(Plan.OVERVIEWS)
         yield f
 
 
 def warmer(f, **kw):
     kw.setdefault("idle_s", 0.0)
     kw.setdefault("prefetch_idle_s", 0.0)
-    kw.setdefault("duty", 1.0)                      # only the 2 ms minimum pause: tests stay quick
+    kw.setdefault("memory", lambda: ((1 << 29) + (1 << 20), 8 << 30))        # 1 MB more than what is left alone
     return Warmer(f, Timeline(f), **kw)
 
 
@@ -120,10 +124,14 @@ def test_warm_up_starts_at_the_view_with_the_visible_channels_first(f, monkeypat
     per = BLOCK_TICKS / RATE
     w.set_view(9.5 * per, [2, 0])                                  # in block 9; channel 2 is the first shown, 1 is hidden
     run_for(w, until=lambda: len(seen) >= 3 * N_BLOCKS)
-    assert [c for c, _r, _b in seen] == [2] * N_BLOCKS + [0] * N_BLOCKS + [1] * N_BLOCKS
-    first = [b + (14 if r else 0) for _c, r, b in seen[:N_BLOCKS]]
-    assert first[0] == 9 and set(first[:3]) == {8, 9, 10}          # nearest the centre first, spreading outwards
-    assert sorted(first) == list(range(N_BLOCKS))
+    assert {c for c, _r, _b in seen[:2 * N_BLOCKS]} == {0, 2} and {c for c, _r, _b in seen[2 * N_BLOCKS:]} == {1}
+    assert seen[:2] == [(2, 0, 9), (0, 0, 9)]                      # side by side: a view needs all of its channels
+    for part in (seen[:2 * N_BLOCKS], seen[2 * N_BLOCKS:]):        # nearest the centre first, spreading outwards
+        blocks = channel_blocks(f, Timeline(f), 0)
+        middle = 0.5 * (blocks.start + blocks.stop)
+        away = [abs(middle[b + (14 if r else 0)] - 9.5 * per) for _c, r, b in part]
+        assert away == sorted(away)
+    assert len(set(seen)) == 3 * N_BLOCKS
 
 
 def test_warm_up_skips_what_the_view_already_decoded(f):

@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QTimer
 
 from adichtion import perf
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +41,7 @@ def test_on_the_steps_are_timed_and_only_numbers_are_written(qapp, synthetic, tm
     w.show()
     try:
         assert isinstance(w._stall, StallMonitor)
+        no_room(w)
         w.open_file_sync(synthetic["path"])
         assert wait_until(qapp, lambda: all(p.level == "envelope" for p in w.stack.plots), timeout=20)
         pump(qapp, 0.2)

@@ -236,7 +236,7 @@ def test_mac_document_summaries(tmp_path):
     write_mac_document(path, channels, [SynthMacRecord(ticks, data, 1_700_000_000.0, comments=[], marks=[])], tick_rate=4000)
     with AdichtFile(path) as f:
         rec = f.records[0]
-        assert f.summary_store(0, 2, create=True) is None               # a calculated channel has no samples
+        assert f.summaries(2) is None                                   # a calculated channel has no samples
         for ch in (0, 1):
             exact = rec.overview(ch, 90)
             got = rec.summary_overview(ch, 90)
@@ -246,18 +246,34 @@ def test_mac_document_summaries(tmp_path):
 
 
 def test_summary_mixes_block_types_and_ignores_nan():
-    from adichtion.file import _ChannelSummaries
-    st = _ChannelSummaries(np.array([0, 10, 20]))
+    from adichtion.file import ChannelSummaries
+    st = ChannelSummaries([np.array([0, 10, 20])])
     st.put(0, np.arange(10, dtype=np.int32))
     st.put(1, np.linspace(0.1, 0.9, 10).astype(np.float32))        # not truncated to the first block's type
     assert st.maxs[1, :10].max() == pytest.approx(0.9) and st.mins[1, 0] == pytest.approx(0.1)
     x = np.array([1, np.nan, 3, 4], dtype=np.float32)
-    st2 = _ChannelSummaries(np.array([0, 4]))
+    st2 = ChannelSummaries([np.array([0, 4])])
     st2.put(0, x)
     assert st2.mins[0, 2] == 3 and st2.maxs[0, 3] == 4 and np.isnan(st2.mins[0, 1])
 
 
 # -- the quick pass: summaries where blocks were decoded, the block index elsewhere, nothing decoded -------------
+
+def test_the_summaries_of_all_records_lie_end_to_end():
+    from adichtion.file import ChannelSummaries
+    bounds = [np.array([0, 10, 13]), np.array([0]), np.array([0, 7])]           # two blocks, a record without the channel, one block
+    st = ChannelSummaries(bounds)
+    assert list(st.first) == [0, 2, 2, 3] and list(st.samples) == [0, 13, 13, 20] and list(st.bounds) == [0, 10, 13, 20]
+    for b, x in ((2, np.arange(7)), (0, -np.arange(10)), (2, np.zeros(7))):
+        st.put(b, x.astype(np.int32))
+    assert st.done == 2 and list(st.have) == [True, False, True]
+    for r, (first, blocks) in enumerate(((0, 2), (2, 0), (2, 1))):
+        rec = st.record(r)
+        assert list(rec.bounds) == list(bounds[r]) and len(rec.have) == blocks
+        assert np.array_equal(rec.maxs, st.maxs[first:first + blocks], equal_nan=True)
+    begin, end, lo, hi = st.record(2).spread(np.array([0]), True)
+    assert list(begin) == list(range(7)) and list(end) == list(range(1, 8)) and list(lo) == list(hi) == list(range(7))
+
 
 @pytest.mark.parametrize("channel", [CH_VOLTS, CH_NEG, CH_FLOAT])
 @pytest.mark.parametrize("start,stop,n", [(0, None, 250), (0, None, 3000), (123456, 190001, 120), (20000, 60000, 777),

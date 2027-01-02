@@ -3,10 +3,10 @@ once more because pyqtgraph applied the view transform lazily inside the first p
 uncovered view is set in the same event-loop turn as the move, not by the debounced pass."""
 import numpy as np
 import pytest
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
 
 from adichtion.ui import channel_stack
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 
 class _PaintCounter(QObject):
@@ -37,7 +37,10 @@ def _settled(qapp, st, t0, t1):
     pump(qapp, 0.3)
 
 
-def test_a_pan_inside_the_decoded_margin_paints_each_plot_once(qapp, window, synthetic):
+@pytest.mark.parametrize("room", [True, False])
+def test_a_pan_inside_the_decoded_margin_paints_each_plot_once(qapp, window, synthetic, room):
+    if not room:
+        no_room(window)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)
@@ -63,6 +66,7 @@ def test_every_range_change_leaves_the_view_transform_current(qapp, window, synt
 
 
 def test_an_uncovered_view_gets_its_coarse_picture_with_the_move_and_only_once(qapp, window, synthetic, monkeypatch):
+    no_room(window)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)
@@ -101,6 +105,7 @@ def test_refresh_draws_the_coarse_picture_again(qapp, window, synthetic):
 def test_a_slow_coarse_pass_is_left_to_the_debounced_timer(qapp, window, synthetic, monkeypatch):
     """A file whose block index is expensive to walk (thousands of records) must not stall every wheel notch: once a
     pass has taken longer than the budget, the picture waits for the debounced pass, as before."""
+    no_room(window)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)
@@ -125,6 +130,7 @@ def test_a_slow_coarse_pass_is_left_to_the_debounced_timer(qapp, window, synthet
 def test_a_burst_of_inputs_draws_the_coarse_picture_once_not_per_input(qapp, window, synthetic, monkeypatch):
     """Queued inputs (a busy GUI thread) must not each pay for a coarse pass: at most one per frame, the debounced
     pass draws the final view."""
+    no_room(window)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)
@@ -146,6 +152,7 @@ def test_a_burst_of_inputs_draws_the_coarse_picture_once_not_per_input(qapp, win
 
 def test_a_detail_result_for_an_older_view_is_dropped(qapp, window, synthetic):
     import numpy as np
+    no_room(window)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)
@@ -181,7 +188,7 @@ def counted(monkeypatch):
 
 
 def _wheel(view, dx):
-    from PySide6.QtCore import QCoreApplication, QPoint, QPointF, Qt
+    from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
     at = QPointF(view.width() / 2, view.height() / 2)
     QCoreApplication.postEvent(view.viewport(), QWheelEvent(at, QPointF(view.viewport().mapToGlobal(at.toPoint())), QPoint(), QPoint(dx, 0),
@@ -230,18 +237,37 @@ def test_updates_are_released_when_the_window_is_hidden_or_the_file_goes_mid_mov
     st.set_range(10.0, 12.0)
     assert not st.updatesEnabled()                  # held while the move is handled
     window.hide()
-    pump(qapp, 0.05)
-    assert st.updatesEnabled()
+    assert wait_until(qapp, st.updatesEnabled, timeout=5)
     window.show()
     st.set_range(11.0, 13.0)
     window.open_file_sync(synthetic["path"])
-    pump(qapp, 0.05)
-    assert st.updatesEnabled() and window.readout.updatesEnabled()
+    assert wait_until(qapp, lambda: st.updatesEnabled() and window.readout.updatesEnabled(), timeout=5)
+    pump(qapp, 0.3)                                 # (the pass that follows a move may hold them once more)
     st.set_range(11.0, 13.0)
     st.one_paint.release()                          # at once, and the events still to come do no harm
     assert st.updatesEnabled()
-    pump(qapp, 0.05)
-    assert st.updatesEnabled()
+    pump(qapp, 0.3)
+    assert st.updatesEnabled() and not st.one_paint._held
+
+
+@pytest.mark.parametrize("room", [True, False])
+def test_several_moves_are_one_picture(counted, qapp, window, synthetic, room):
+    """Each plot is painted once for them all, and nothing of them is left for a second time."""
+    if not room:
+        no_room(window)
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 20.0)
+    st.runner.submit = lambda *a, **k: 0            # (no curve from the worker, which is a picture of its own)
+    counted.seen.clear()
+    for t0, t1 in ((11.0, 18.0), (11.5, 17.0), (11.6, 17.1)):
+        st._coarse_ms, st._coarse_end = 0.0, 0.0
+        st.set_range(t0, t1)
+    assert st.one_paint._held and not counted.seen
+    for _ in range(4):
+        QCoreApplication.sendPostedEvents()
+        assert sorted(k for k, _ in counted.seen) == st.visible_channels and not st.one_paint._held
+    assert all(st.plots[c].detail_covers(11.6, 17.1, st.column_s()) for c in st.visible_channels) is room
 
 
 def test_the_cursor_repaints_strips_not_plots(counted, qapp, window, synthetic):

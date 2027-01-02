@@ -19,19 +19,20 @@ import math
 import sys
 from collections import deque
 from functools import partial
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPen, QWheelEvent
-from PySide6.QtWidgets import (QGraphicsItem, QGraphicsScene, QHBoxLayout, QLabel, QScrollArea, QScrollBar, QSizePolicy, QSplitter, QToolButton, QVBoxLayout,
+from PySide6.QtWidgets import (QGraphicsItem, QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QScrollArea, QScrollBar, QSizePolicy, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
 import time
 
 from .. import perf
 from ..file import AdichtFile
+from ..memory import memory_status
 from . import lod, theme
 from .columns import PixelGrid
 from .plot_axis import MinPitchAxis, TimedAxis
@@ -42,6 +43,10 @@ from .workers import JobRunner
 
 RENDER_DEBOUNCE_MS = 60
 RENDER_MAX_WAIT_MS = 150        # a hand that keeps moving still gets a pass this often (the debounce alone would wait for it to stop)
+CURVES_ZOOM_MS = 6.0            # what the curves made from memory may take of a picture; those that can wait for the next one then do
+CURVES_PAN_MS = 1.0             # ... while panning, where they are made ahead of the view and there is time for it
+CURVES_AHEAD = 0.35             # how close ahead of the view (a fraction of it) a curve may end before it is made anew ...
+CURVES_LEAD = 1.25              # ... and how far ahead it then reaches
 COARSE_SYNC_BUDGET_MS = 8.0     # the coarse picture is drawn with the move itself only while a pass takes less than this
 COARSE_SYNC_MIN_GAP_S = 0.016   # ...and at most once per frame: a burst of queued inputs leaves the rest to the debounced pass
 BARE_AXIS_HEIGHT = 6            # height (px) of the bottom axis of every plot but the lowest: its ticks alone
@@ -220,17 +225,19 @@ class OnePaint(QObject):
 
     Every plot is a scene of its own, and a scene with something to repaint has the whole window painted and flushed at
     once: a move of nine channels reached the screen in ten rounds, one plot after the other.  So the stack holds its
-    updates back while a move is handled (:meth:`hold`).  An event that is posted twice, and so comes after the
-    updates the scenes have queued meanwhile, lets go of them and paints the window there and then; left to
-    the event loop, the next input in the queue would hold them back again, and nothing would be drawn."""
+    updates back while a move is handled (:meth:`hold`).  An event that comes after it takes in the updates the scenes have
+    queued meanwhile, lets go of them all and paints the window there and then; left to
+    the event loop, the next input in the queue would hold them back again, and nothing would be drawn.
+
+    ``before`` makes what the picture still needs, once for however many moves it is of."""
 
     _RELEASE = QEvent.Type(QEvent.registerEventType())
 
-    def __init__(self, widget: QWidget):
+    def __init__(self, widget: QWidget, before: Callable[[], object] = lambda: None):
         super().__init__(widget)
+        self._before = before
         self.widgets = [widget]                 # what moves with the view: the stack, and the window's read-out of it
         self._held: list[QWidget] = []
-        self._second = False
 
     def hold(self) -> None:
         if self._held:
@@ -238,7 +245,6 @@ class OnePaint(QObject):
         self._held = [w for w in self.widgets if w.updatesEnabled()]
         for w in self._held:
             w.setUpdatesEnabled(False)
-        self._second = False
         if self._held:
             QCoreApplication.postEvent(self, QEvent(self._RELEASE))
 
@@ -251,13 +257,15 @@ class OnePaint(QObject):
     def event(self, ev) -> bool:
         if ev.type() != self._RELEASE:
             return super().event(ev)
-        if not self._second:
-            self._second = True
-            QCoreApplication.postEvent(self, QEvent(self._RELEASE))
-        elif self._held:
+        if self._held:
             window = self._held[0].window()
-            self.release()
-            QCoreApplication.sendPostedEvents(window, QEvent.UpdateRequest.value)
+            try:
+                self._before()
+            finally:                            # (whatever happens, the plots never stay held)
+                for view in self.parent().findChildren(QGraphicsView):
+                    QCoreApplication.sendPostedEvents(view.scene(), QEvent.MetaCall.value)
+                self.release()
+                QCoreApplication.sendPostedEvents(window, QEvent.UpdateRequest.value)
         return True
 
 
@@ -934,7 +942,8 @@ class ChannelStack(QWidget):
         self._coarse_end = 0.0                  # when the last coarse pass finished (perf_counter)
         self._coarse_ms = 0.0                   # smoothed duration of a coarse pass (decides whether one runs with the move)
         self._axis_width = theme.PLOT_AXIS_WIDTH
-        self.one_paint = OnePaint(self)
+        self.one_paint = OnePaint(self, self._curves_from_memory)
+        self._turn = 0                          # whose turn it is among the curves made from memory (a place in _visible)
         self._all_summarised = False            # the background sweep has been through the whole file
         self._drag_anchor: Optional[float] = None
         self._pal = theme.plot_palette()
@@ -945,6 +954,7 @@ class ChannelStack(QWidget):
         # prefetch and warm-up decode in the background on a runner of their own (a long job on `runner` would delay
         # every render behind it) and only while the user is quiet (`activity`)
         self.activity = Activity()
+        self.memory = memory_status             # () -> (free, installed) bytes: how much of a recording is kept (the tests set their own)
         self.warmer: Optional[Warmer] = None
         self._warm_job = 0
         self._warm_enabled = True
@@ -1054,7 +1064,7 @@ class ChannelStack(QWidget):
 
     # -- background decoding -----------------------------------------------------------------
     def _start_warmer(self) -> None:
-        self.warmer = Warmer(self.file, self.timeline, self.activity, warm=self._warm_enabled)
+        self.warmer = Warmer(self.file, self.timeline, self.activity, warm=self._warm_enabled, memory=self.memory)
         self.activity.touch()                   # opening is activity: the sweep starts once the first pictures are done
         self._warm_job = self.warm_runner.submit("warm", self.warmer.run)
 
@@ -1567,9 +1577,52 @@ class ChannelStack(QWidget):
         ahead = min(RENDER_AHEAD_MAX, max(RENDER_AHEAD, self._pan_speed * wait))
         return ahead, min(RENDER_LEAD_MAX, max(RENDER_LEAD, 2.0 * ahead))
 
+    def _curves_from_memory(self, settled: bool = False) -> None:
+        """Make the curves the view lacks for the channels whose samples (or, for a wide view, summaries) are in memory.
+        It takes a fraction of a millisecond each, so it is done for every picture, and the view shows the samples
+        themselves however it is moved.  A curve that leaves a part of the view bare is made at once.  One that was made for
+        another zoom, or is soon at its end, waits for the next picture when this one's time is up; they take turns."""
+        f, tl, n = self.file, self.timeline, len(self._visible)
+        if f is None or tl is None or not n:
+            return
+        x0, x1 = self.view_range()
+        grid, span, way = self._grid(), x1 - x0, 0 if settled else self._pan_dir
+        margin = {way: CURVES_LEAD, -way: RENDER_MARGIN} if way else {1: RENDER_MARGIN, -1: RENDER_MARGIN}
+        reach = max(0.0, x0 - span * margin[-1]), min(tl.duration_s, x1 + span * margin[1])
+        wanted = max(0.0, x0 - span * CURVES_AHEAD * (way < 0)), min(tl.duration_s, x1 + span * CURVES_AHEAD * (way > 0))
+        bare, blurred, ending = [], [], []
+        for i in range(n):
+            place = (self._turn + i) % n
+            p = self.plots[self._visible[place]]
+            if p.detail_covers(*wanted, grid.column_s):
+                continue
+            if p.detail_covers(x0, x1, grid.column_s):
+                ending.append(place)
+                continue
+            cover = p.detail_usable(x0, x1, grid.column_s)
+            (bare if cover is None or cover[0] > x0 + 1e-9 or cover[1] < x1 - 1e-9 else blurred).append(place)
+        started = self._clock()
+        for places, budget_ms in ((bare, math.inf), (blurred, CURVES_ZOOM_MS), (ending, CURVES_PAN_MS)):
+            for place in places:
+                if not settled and (self._clock() - started) * 1000.0 > budget_ms:
+                    break
+                # as far as the curve should reach, or the view alone where the rest has not been loaded yet
+                if self._curve_from_memory(place, *reach, grid) or (places is not ending and self._curve_from_memory(place, x0, x1, grid)):
+                    self._turn = place + 1
+
+    def _curve_from_memory(self, place: int, a: float, b: float, grid: PixelGrid) -> bool:
+        c, part = self._visible[place], grid.over(a, b)
+        if not lod.at_hand(self.file, self.timeline, c, part):
+            return False
+        self.one_paint.hold()                   # (in a pass that follows a move: one picture of them all)
+        with perf.quiet_span("curve.from_memory"):
+            x, y, level, column_s = lod.detail_for_range(self.file, self.timeline, c, part)
+            self._show_result(Detail(c, a, b, x, y, level, 1.0 / grid.column_s, column_s, False), fit=False)
+        return True
+
     def _coarse_pass(self) -> list[int]:
-        """Draw the block-index envelope for every shown channel whose decoded curve does not cover the view, and
-        return those channels (their decoded curve is still to come).  A channel already showing the coarse picture of
+        """Draw the block-index envelope for every shown channel whose decoded curve does not cover the view and cannot be
+        made from memory, and return those channels (their decoded curve is still to come).  A channel already showing the coarse picture of
         this very view is left alone, so the picture is set once and the plot repaints once, not again when the
         debounced pass finds the same view."""
         if not self._visible:
@@ -1583,7 +1636,7 @@ class ChannelStack(QWidget):
         with perf.span("render.coarse", buckets=grid.over(x0, x1).count) as sp:
             for c in self._visible:
                 p = self.plots[c]
-                if p.detail_covers(x0, x1, grid.column_s):
+                if p.detail_covers(x0, x1, grid.column_s) or lod.at_hand(self.file, self.timeline, c, grid.over(x0, x1)):
                     continue
                 pending.append(c)
                 if p.coarse_key == key:
@@ -1632,6 +1685,9 @@ class ChannelStack(QWidget):
         grid = self._grid()
         f, tl = self.file, self.timeline
         span = x1 - x0
+        if self.warmer is not None:
+            self.warmer.set_view(0.5 * (x0 + x1), list(self._visible))     # the sweep goes on where the user is looking
+        self._curves_from_memory(settled)
         pending = self._coarse_pass()
         if self._auto_zoom and settled:
             self.zoom_to_fit()                  # the move is over (the render is debounced): fit what is drawn now
@@ -1640,7 +1696,8 @@ class ChannelStack(QWidget):
             # panning: the curve is wanted before the view runs off the one on screen, and further on that side
             ahead, lead = self._look_ahead()
             a0, a1 = (x0, min(tl.duration_s, x1 + span * ahead)) if self._pan_dir > 0 else (max(0.0, x0 - span * ahead), x1)
-            pending = [c for c in self._visible if not self.plots[c].detail_covers(a0, a1, grid.column_s)]
+            pending = [c for c in self._visible if not (self.plots[c].detail_covers(a0, a1, grid.column_s)
+                                                        or lod.at_hand(f, tl, c, grid.over(a0, a1)))]
             if self._pan_dir > 0:
                 lead_r = lead
             else:
@@ -1656,8 +1713,6 @@ class ChannelStack(QWidget):
         live = self._render_live
         if not settled and live is not None and live[1] <= x0 and live[2] >= x1:
             return                              # the job in flight still serves this view: let it finish
-        if self.warmer is not None:
-            self.warmer.set_view(0.5 * (x0 + x1), list(self._visible))     # the sweep starts where the user is looking
         self._render_job = self.runner.submit("render", partial(_render_job, f, tl, list(pending), a, b, grid.over(a, b)))
         self._render_live = (self._render_job, a, b)
 
@@ -1680,19 +1735,23 @@ class ChannelStack(QWidget):
                 self._show_result(payload, fit)
 
     def _show_result(self, payload: Detail, fit: bool) -> None:
-        """Put a decoded curve from the worker on screen, unless the view has left it behind.  ``fit`` lets the
+        """Put a decoded curve on screen, unless the view has left it behind or a better one is there.  ``fit`` lets the
         auto-zoom fit the y-axis to it (not while the view is moving: the pass after the last move fits them all)."""
         c, a, b = payload.channel, payload.a, payload.b
         x0, x1 = self.view_range()
         if not 0 <= c < len(self.plots):
             return
         p = self.plots[c]
+        column_s, cur = self.column_s(), p._detail_cover
         covers = a <= x0 + 1e-9 and b >= x1 - 1e-9
+        if p.detail_covers(x0, x1, column_s) and not (abs(payload.density * column_s - 1.0) < 1e-6 and covers
+                                                      and (a < cur[0] - 1e-9 or b > cur[1] + 1e-9)):
+            perf.count("render.result_stale")       # made from memory meanwhile: for the present zoom, and no shorter than this one
+            return
         if not covers:
             # the view moved on since the job began.  Its curve is still the better picture when it shows more of the
             # view than the decoded curve on screen does (the strip it misses is then drawn the quick way); otherwise
             # it is dropped
-            cur = p._detail_cover
             shown = min(cur[1], x1) - max(cur[0], x0) if cur is not None else 0.0
             if min(b, x1) - max(a, x0) <= max(shown, 0.0) + 1e-9:
                 perf.count("render.result_stale")
