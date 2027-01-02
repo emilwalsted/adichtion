@@ -97,6 +97,13 @@ UPSAMPLE_CHUNK_TICKS = 1 << 20
 #: is served from the summaries instead of from the samples (``Record.overview``).
 SUMMARY_BUCKETS = 32
 
+#: The cells of the finer summary kept beside it (one per 31 ticks of a full block, 4 kB a block): what the viewer
+#: makes its curves from as long as eight of them or more go into a column of pixels (``ui/columns.py``).  A
+#: multiple of ``SUMMARY_BUCKETS``, so the buckets are made from the cells.
+SUMMARY_CELLS = 512
+#: float32 holds whole numbers up to this exactly, so the cells of an ADC channel need no more than 4 bytes.
+_FLOAT32_WHOLE = 1 << 24
+
 
 def _available_memory() -> Optional[int]:
     """Bytes of RAM that are free right now, or None when the platform will not say."""
@@ -196,17 +203,22 @@ class _ChannelSummaries:
     """Min/max summary of every decoded block of one channel of one record, in the stored
     (raw) values.  ``bounds`` are the sample numbers at which the blocks start (and the end of the
     last); block ``b`` holds ``count[b]`` buckets of ``bounds[b+1]-bounds[b]`` samples divided as
-    evenly as ``minmax_envelope`` divides them.  A block that was never decoded has ``have[b]`` False."""
+    evenly as ``minmax_envelope`` divides them, and ``cell_count[b]`` finer cells divided the same way
+    (``cell_mins``, ``cell_maxs``).  A block that was never decoded has ``have[b]`` False."""
 
     def __init__(self, bounds: np.ndarray):
         self.bounds = bounds
         nb = len(bounds) - 1
         self.have = np.zeros(nb, dtype=bool)
         self.count = np.zeros(nb, dtype=np.int32)          # buckets of the block (0: it holds no samples)
+        self.cell_count = np.zeros(nb, dtype=np.int32)
         self.n = np.zeros(nb, dtype=np.int64)              # samples the block held when it was decoded
         # float64 holds int32 counts and float32 values exactly, whatever mix of block types a channel has
         self.mins = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
         self.maxs = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
+        # float32 does too for every 16-bit count; a channel with larger counts gets float64 when the first one comes
+        self.cell_mins = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
+        self.cell_maxs = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
         self._lock = threading.Lock()
 
     def put(self, block: int, data: np.ndarray) -> bool:
@@ -216,15 +228,38 @@ class _ChannelSummaries:
             if self.have[block]:
                 return False
             if n:
-                k = min(SUMMARY_BUCKETS, n)
+                k = min(SUMMARY_CELLS, n)
                 edges = (np.arange(k, dtype=np.int64) * n) // k
-                # fmin/fmax ignore NaN (a bucket of only NaN stays NaN), as the envelope spreading does
-                self.mins[block, :k] = np.fmin.reduceat(data, edges)
-                self.maxs[block, :k] = np.fmax.reduceat(data, edges)
-                self.count[block] = k
+                # fmin/fmax ignore NaN (a cell of only NaN stays NaN), as the envelope spreading does
+                lo, hi = np.fmin.reduceat(data, edges), np.fmax.reduceat(data, edges)
+                if data.dtype.kind != "f" and self.cell_mins.dtype != np.float64 \
+                        and max(-int(lo.min()), int(hi.max())) > _FLOAT32_WHOLE:
+                    self.cell_mins, self.cell_maxs = self.cell_mins.astype(np.float64), self.cell_maxs.astype(np.float64)
+                self.cell_mins[block, :k], self.cell_maxs[block, :k] = lo, hi
+                self.cell_count[block] = k
+                if k == SUMMARY_CELLS:      # the edges of the buckets are edges of cells
+                    b = SUMMARY_BUCKETS
+                    self.mins[block] = np.fmin.reduce(lo.reshape(b, -1), axis=1)
+                    self.maxs[block] = np.fmax.reduce(hi.reshape(b, -1), axis=1)
+                else:
+                    b = min(SUMMARY_BUCKETS, n)
+                    edges = (np.arange(b, dtype=np.int64) * n) // b
+                    self.mins[block, :b] = np.fmin.reduceat(data, edges)
+                    self.maxs[block, :b] = np.fmax.reduceat(data, edges)
+                self.count[block] = b
                 self.n[block] = n
             self.have[block] = True        # last: a reader that sees it also sees the numbers
         return True
+
+    def spread(self, blocks: np.ndarray, fine: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``(begin, end, min, max)`` of the buckets (``fine``: the cells) of ``blocks``, in order, where a bucket begins
+        and ends counted in samples of the record.  The blocks must have been decoded."""
+        k, mins, maxs = (SUMMARY_CELLS, self.cell_mins, self.cell_maxs) if fine else (SUMMARY_BUCKETS, self.mins, self.maxs)
+        cnt = (self.cell_count if fine else self.count)[blocks].astype(np.int64)[:, None]
+        j = np.arange(k + 1, dtype=np.int64)[None, :]
+        edges = self.bounds[blocks][:, None] + (j * self.n[blocks][:, None]) // np.maximum(cnt, 1)
+        valid = j[:, :-1] < cnt
+        return edges[:, :-1][valid], edges[:, 1:][valid], mins[blocks][valid], maxs[blocks][valid]
 
 
 def _channel_dtypes(chart: ChartData) -> list[str]:
@@ -1141,7 +1176,8 @@ class Record:
                        units: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """``(time, min, max)`` of ``[start, stop)`` in ``n_points`` buckets from what is at hand,
         with nothing decoded: the min/max summaries of the blocks that were decoded before
-        (``SUMMARY_BUCKETS`` per block) and the block index for the others (NaN where the index
+        (``SUMMARY_BUCKETS`` per block, or the ``SUMMARY_CELLS`` where those would be wider than a
+        bucket asked for) and the block index for the others (NaN where the index
         holds no min/max).  Each piece feeds every bucket it overlaps, so the envelope is never
         narrower than the samples; it is a first picture for a viewer, not a measurement."""
         stop = self.ticks if stop is None else min(stop, self.ticks)
@@ -1155,19 +1191,17 @@ class Record:
             k1 = min(int(np.searchsorted(b0, t1, side="left")), len(b0))
             fine = np.flatnonzero(store.have[k0:k1] & (store.count[k0:k1] > 0)) + k0
             if len(fine):
-                cnt = store.count[fine].astype(np.int64)
-                j = np.arange(SUMMARY_BUCKETS + 1, dtype=np.int64)[None, :]
-                edges = store.bounds[fine][:, None] + (j * store.n[fine][:, None]) // cnt[:, None]
-                valid = j[:, :-1] < cnt[:, None]
                 rate = self.sample_rate_hz(channel)
-                mn, mx = store.mins[fine][valid], store.maxs[fine][valid]
+                # the cells where a bucket of the block would be wider than one asked for
+                e0, e1, mn, mx = store.spread(fine, int(store.n[fine].max()) / SUMMARY_BUCKETS / rate > (t1 - t0) / n_points)
+                mn, mx = mn.astype(np.float64), mx.astype(np.float64)
                 if units:
                     a, b = self.convert(channel, mn), self.convert(channel, mx)
                     mn, mx = np.fmin(a, b), np.fmax(a, b)                    # a negative slope swaps them
                 rest = np.ones(len(b0), dtype=bool)
                 rest[fine] = False
-                b0 = np.concatenate([b0[rest], (edges[:, :-1] / rate)[valid]])
-                b1 = np.concatenate([b1[rest], (edges[:, 1:] / rate)[valid]])
+                b0 = np.concatenate([b0[rest], e0 / rate])
+                b1 = np.concatenate([b1[rest], e1 / rate])
                 mins, maxs = np.concatenate([mins[rest], mn]), np.concatenate([maxs[rest], mx])
         return self._spread(t0, t1, n_points, b0, b1, mins, maxs)
 

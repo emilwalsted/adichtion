@@ -140,7 +140,7 @@ def test_a_detail_pass_prefetches_the_blocks_next_to_the_view(qapp, window, doc)
     assert wait_until(qapp, lambda: all(p.level in ("envelope", "coarse") for p in window.stack.plots), timeout=20)
     pump(qapp, 0.2)
     window.stack.set_range(100.0, 110.0)                         # ten records wide: decoded samples
-    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, 800) for p in window.stack.plots), timeout=20)
+    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, window.stack.column_s()) for p in window.stack.plots), timeout=20)
     blocks = channel_blocks(f, window.timeline, 0)
     assert blocks.in_range(97.5, 112.5) == slice(97, 113)         # the pass decoded these records' blocks ...
     assert wait_until(qapp, lambda: w.decoded >= 10 and not w._has_prefetch(), timeout=20)
@@ -161,7 +161,7 @@ def test_a_prefetch_waits_for_the_user(qapp, window, doc):
     assert wait_until(qapp, lambda: all(p.level in ("envelope", "coarse") for p in window.stack.plots), timeout=20)
     pump(qapp, 0.2)
     window.stack.set_range(100.0, 110.0)
-    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, 800) for p in window.stack.plots), timeout=20)
+    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, window.stack.column_s()) for p in window.stack.plots), timeout=20)
     n = w.decoded
     t_end = time.monotonic() + 0.25
     while time.monotonic() < t_end:                              # the user keeps moving the cursor

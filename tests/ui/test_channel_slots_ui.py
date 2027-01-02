@@ -27,8 +27,8 @@ def slots_doc(tmp_path_factory):
 
 
 def _drawn_in(p, block) -> bool:
-    x = p._curve_x[np.isfinite(p._curve_y)]
-    return bool(((x > block.start_s) & (x < block.start_s + block.duration_s)).any())
+    x, pixel = p._curve_x[np.isfinite(p._curve_y)], p.vb.column_s()         # (two blocks share the column their border is in)
+    return bool(((x > block.start_s + pixel) & (x < block.start_s + block.duration_s - pixel)).any())
 
 
 def test_the_plots_and_the_panels(qapp, window, slots_doc):

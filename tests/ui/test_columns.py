@@ -1,0 +1,210 @@
+"""The strokes of ``columns.py`` and ``lod.detail_for_range`` against the truth worked out one column at a time."""
+import numpy as np
+import pytest
+
+from adichtion import AdichtFile
+from adichtion.blocks import BLOCK_TICKS
+from adichtion.file import SUMMARY_CELLS
+from adichtion.synth import (SynthChannel, SynthMacChannel, SynthMacRecord, SynthRecord, write_mac_document,
+                             write_synthetic)
+from adichtion.ui import columns, lod
+from adichtion.ui.columns import PixelGrid
+from adichtion.ui.timeline import Timeline
+
+RATE = 1000
+TICKS = (5 * BLOCK_TICKS + 4321, 900, 2 * BLOCK_TICKS)          # a long record, one under a second, one of whole blocks
+
+
+@pytest.fixture(scope="module")
+def path(tmp_path_factory):
+    rng = np.random.default_rng(8)
+    channels = [SynthChannel("Walk", "int16", ("cmH2O", 13.34, -0.635), 10.0),
+                SynthChannel("Noise", "int16", ("mV", -2.0, 5.0), 10.0),                # a negative slope swaps the ends
+                SynthChannel("Calc", "float32", None, 10.0, lsb=0.2 * 1.024 / 32768)]
+    records = []
+    for i, n in enumerate(TICKS):
+        r = SynthRecord(n, start_utc=1_700_000_000.0 + 1000.0 * i)
+        r.data = {0: np.clip(np.cumsum(rng.integers(-40, 41, n)), -32768, 32767).astype(np.int32),
+                  1: rng.integers(-9000, 9001, n).astype(np.int32),
+                  2: np.where(rng.random(n) < 0.01, 4000.0, rng.normal(0, 30, n)).astype(np.float32)}
+        records.append(r)
+    p = tmp_path_factory.mktemp("columns") / "columns.adicht"
+    write_synthetic(p, channels, records, tick_rate=RATE)
+    return str(p)
+
+
+def strokes(x, y, grid):
+    """``{column: [(low, high), ...]}`` of a curve in the form the plots get it, one pair per record in the column."""
+    ok = np.isfinite(y)
+    assert np.array_equal(ok, np.isfinite(x))
+    xs, lo, hi = x[ok][0::2], y[ok][0::2], y[ok][1::2]
+    assert np.array_equal(xs, x[ok][1::2]) and (lo <= hi).all()
+    k = (xs - grid.phase) / grid.column_s - 0.5
+    assert np.allclose(k, np.rint(k), atol=1e-3)
+    out = {}
+    for i, a, b in zip(np.rint(k).astype(int), lo, hi):
+        out.setdefault(int(i), []).append((a, b))
+    return out
+
+
+def truth(f, tl, channel, grid):
+    """The same from the definition: the line through a record's samples, cut at the borders of each column."""
+    out = {}
+    for r, rec in enumerate(f.records):
+        y = rec.read(channel)
+        rate = rec.sample_rate_hz(channel)
+        t = tl.starts[r] - grid.phase + np.arange(len(y)) / rate
+        for k in range(grid.first, grid.stop):
+            a, b = k * grid.column_s, (k + 1) * grid.column_s
+            if b <= t[0] + 1e-9 or a > t[-1] + 1e-9:
+                continue
+            ends = np.interp([max(a, t[0]), min(b, t[-1])], t, y)
+            own = y[(t >= a - 1e-9) & (t < b - 1e-9)]
+            vals = np.concatenate([ends, own])
+            out.setdefault(k, []).append((vals.min(), vals.max()))
+    return out
+
+
+def same(got, want, tolerance):
+    assert sorted(got) == sorted(want)
+    for k in want:
+        assert len(got[k]) == len(want[k]), k
+        assert np.allclose(np.array(got[k]), np.array(want[k]), rtol=0, atol=tolerance), (k, got[k], want[k])
+
+
+@pytest.mark.parametrize("channel", [0, 1, 2])
+@pytest.mark.parametrize("a,span,n", [(3.0, 0.9, 700), (30.0, 5.0, 900), (79.9, 8.0, 700), (0.0, 40.0, 900), (83.9, 1.7, 50)],
+                         ids=["1.3 samples", "5.6 samples", "over two borders", "44 samples", "in a short record"])
+def test_every_column_shows_what_the_line_covers_there(path, channel, a, span, n):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        grid = PixelGrid(span / n, a - 0.3 * span / n).over(a, a + span)        # a view that begins inside a column
+        x, y, level, column = lod.detail_for_range(f, tl, channel, grid)
+        assert column == grid.column_s and level == ("samples" if span / n * RATE <= 2 else "envelope")
+        same(strokes(x, y, grid), truth(f, tl, channel, grid), 1e-9 * np.nanmax(np.abs(y)))
+
+
+@pytest.mark.parametrize("channel", [0, 1, 2])
+def test_strokes_from_the_summaries_differ_by_one_cell_at_most(path, channel):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        w = 8.0 * BLOCK_TICKS / SUMMARY_CELLS / RATE                            # the narrowest column made from cells
+        grid = PixelGrid(w, 0.01).over(0.0, tl.duration_s)
+        x, y, level, column = lod.detail_for_range(f, tl, channel, grid)
+        assert level == "envelope" and column == w
+        blocks = sum(len(r.block_ticks) for r in f.records)
+        assert f.cache_stats()[1] == blocks                                     # every block once, for its summary
+        again = lod.detail_for_range(f, tl, channel, grid)
+        assert f.cache_stats()[1] == blocks and np.array_equal(again[1], y, equal_nan=True)
+        got, want = strokes(x, y, grid), truth(f, tl, channel, grid)
+        assert sorted(got) == sorted(want)
+        cell = BLOCK_TICKS / SUMMARY_CELLS / RATE
+        wide = truth(f, tl, channel, PixelGrid(w, 0.01).over(0.0, tl.duration_s))
+        whole = {r: rec.read(channel) for r, rec in enumerate(f.records)}
+        for k, pairs in got.items():
+            lo, hi = min(p[0] for p in pairs), max(p[1] for p in pairs)
+            # nothing the samples of the column reach is left out, except in the cell that lies over its right border ...
+            a, b = grid.phase + k * w, grid.phase + (k + 1) * w
+            inner, outer = [], []
+            for r, data in whole.items():
+                t = tl.starts[r] + np.arange(len(data)) / RATE
+                inner.append(data[(t >= a + cell) & (t < b - cell)])
+                outer.append(data[(t >= a - cell) & (t < b + cell)])
+            inner, outer = np.concatenate(inner), np.concatenate(outer)
+            if len(inner):
+                assert lo <= inner.min() + 1e-9 and hi >= inner.max() - 1e-9, k
+            # ... and nothing is added that is further than a cell outside it
+            reach = [v for q in (k - 1, k, k + 1) for p in wide.get(q, []) for v in p]
+            assert lo >= min(min(reach), outer.min()) - 1e-9 and hi <= max(max(reach), outer.max()) + 1e-9, k
+
+
+def test_two_passes_agree_to_the_last_bit_where_they_overlap(path):
+    """Nothing shimmers under a pan: the columns belong to the zoom, not to the view."""
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        for w in (0.0031, 0.11, 0.29):
+            grid = PixelGrid(w, 1.2345)
+            one = strokes(*lod.detail_for_range(f, tl, 1, grid.over(5.0, 60.0))[:2], grid)
+            two = strokes(*lod.detail_for_range(f, tl, 1, grid.over(20.0, 75.0))[:2], grid)
+            both = (set(one) & set(two)) - {min(two), max(one)}
+            assert len(both) > 100 and all(one[k] == two[k] for k in both)
+
+
+def test_neighbouring_strokes_meet_and_records_are_not_joined(path):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        grid = PixelGrid(0.25, 0.0).over(0.0, tl.duration_s)                    # from the cells
+        for channel in range(3):
+            x, y, _level, _w = lod.detail_for_range(f, tl, channel, grid)
+            assert np.isnan(y).sum() == len(f.records) - 1                      # one break between each two records
+            for part in np.split(np.arange(len(y)), np.flatnonzero(np.isnan(y))):
+                v = y[part][np.isfinite(y[part])]
+                lo, hi = v[0::2], v[1::2]
+                assert (lo[1:] <= hi[:-1]).all() and (hi[1:] >= lo[:-1]).all()
+
+
+def test_few_samples_are_a_line_and_a_very_wide_view_is_the_block_index(path):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        x, y, level, column = lod.detail_for_range(f, tl, 0, PixelGrid(0.0002, 10.0).over(10.0, 10.2))
+        assert (level, column) == ("samples", 0.0) and np.allclose(np.diff(x), 1 / RATE)
+        f.clear_cache()
+        wide = PixelGrid(4.5, 0.0).over(0.0, tl.duration_s)                     # a column of more than a quarter block
+        x, y, level, column = lod.detail_for_range(f, tl, 0, wide)
+        assert (level, column) == ("envelope", 0.0) and f.cache_stats() == (0, 0)      # nothing decoded for it
+        for r, rec in enumerate(f.records):
+            for b in range(rec.n_blocks(0)):
+                f.decode_block(r, b, 0)
+        x, y, level, column = lod.detail_for_range(f, tl, 0, wide)
+        assert (level, column) == ("envelope", 4.5)                             # every block summarised: strokes
+
+
+def test_a_job_that_is_stale_stops_between_blocks(path):
+    with AdichtFile(path) as f:
+        tl = Timeline(f)
+        asked = []
+
+        def stale():
+            asked.append(1)
+            return len(asked) > 2
+
+        lod.detail_for_range(f, tl, 0, PixelGrid(0.3, 0.0).over(0.0, tl.duration_s), stale=stale)
+        assert f.cache_stats()[1] == 2
+
+
+def test_nan_and_infinities_are_left_out():
+    data = np.array([1, 2, np.nan, 4, np.inf, 6, 7, -np.inf, 9, 10], dtype=np.float32)
+    grid = PixelGrid(2.0, 0.0, 0, 5)
+    k, lo, hi = columns.from_samples(lambda i, j: data[i:j], lambda v: v, 0.0, 1.0, len(data), grid)
+    assert np.isfinite(lo).all() and np.isfinite(hi).all() and 0 in k and 4 in k
+    assert columns.from_samples(lambda i, j: np.full(j - i, np.nan, np.float32), lambda v: v, 0.0, 1.0, 10, grid)[0].size == 0
+    assert columns.from_cells(np.arange(8) / 4, np.full(8, np.nan), np.full(8, np.nan), lambda v: v, grid)[0].size == 0
+    assert columns.curve([None], grid)[0].size == 0
+
+
+def test_a_mac_document_with_a_slow_channel(tmp_path):
+    rng = np.random.default_rng(6)
+    ticks = 3 * BLOCK_TICKS + 700
+    chans = [SynthMacChannel("Fast", 1, "V", 2.048), SynthMacChannel("Slow", 40, "V", 10.24, units=("cmH2O", 33.9, 1.4, True))]
+    data = [np.cumsum(rng.integers(-300, 301, ticks)).astype(np.int64), np.cumsum(rng.integers(-30, 31, -(-ticks // 40))).astype(np.int64)]
+    p = tmp_path / "Mac document"
+    write_mac_document(p, chans, [SynthMacRecord(ticks, data, 1_700_000_000.0, comments=[], marks=[])], tick_rate=4000)
+    with AdichtFile(p) as f:
+        tl = Timeline(f)
+        for channel, w in ((0, 0.003), (1, 0.03), (1, 0.005)):                  # the slow one: 100 samples a second
+            grid = PixelGrid(w, 0.0).over(1.0, 1.0 + 300 * w)
+            x, y, _level, column = lod.detail_for_range(f, tl, channel, grid)
+            assert column == w
+            same(strokes(x, y, grid), truth(f, tl, channel, grid), 1e-9 * np.nanmax(np.abs(y)))
+
+
+def test_a_block_the_file_does_not_hold_leaves_the_others_in_place(path, monkeypatch):
+    with AdichtFile(path) as f:
+        rec = f.records[0]
+        want = rec.read_raw(0, 15000, 49000).astype(float)
+        real = type(f).decode_block
+        monkeypatch.setattr(type(f), "decode_block",
+                            lambda self, r, b, c, cache=True: np.zeros(0, np.int32) if b == 1 else real(self, r, b, c, cache))
+        got = lod._stored(rec, 0, 15000, 49000)
+        gone = np.arange(15000, 49000) // BLOCK_TICKS == 1
+        assert np.isnan(got[gone]).all() and np.array_equal(got[~gone], want[~gone])

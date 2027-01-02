@@ -31,7 +31,7 @@ class _PaintCounter(QObject):
 
 def _settled(qapp, st, t0, t1):
     st.set_range(t0, t1)
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(t0, t1, int(st._master().vb.width())) for c in st.visible_channels),
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(t0, t1, st.column_s()) for c in st.visible_channels),
                       timeout=20)
     pump(qapp, 0.3)
 
@@ -47,7 +47,7 @@ def test_a_pan_inside_the_decoded_margin_paints_each_plot_once(qapp, window, syn
     for c in st.visible_channels:                                  # the view transform is current before any paint
         assert not getattr(st.plots[c].vb, "_matrixNeedsUpdate", False)
     pump(qapp, 0.4)                                                # past the debounced pass (it has nothing to draw)
-    assert st.view_range()[0] == pytest.approx(10.5)
+    assert st.view_range()[0] == pytest.approx(10.5, abs=st.column_s())
     assert all(n <= 1 for n in counter.counts.values()), counter.counts
     assert sum(counter.counts.values()) >= 1
 
@@ -84,7 +84,7 @@ def test_an_uncovered_view_gets_its_coarse_picture_with_the_move_and_only_once(q
     st._coarse_ms, st._coarse_end = 0.0, 0.0
     st.set_range(11.0, 11.5)                                       # a new view is
     assert len(calls) == 2 * len(st.visible_channels)
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(11.0, 11.5, 800) for c in st.visible_channels), timeout=20)
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(11.0, 11.5, st.column_s()) for c in st.visible_channels), timeout=20)
     assert all(st.plots[c].coarse_key is None for c in st.visible_channels)    # the decoded curve replaced the coarse one
 
 
@@ -94,7 +94,7 @@ def test_refresh_draws_the_coarse_picture_again(qapp, window, synthetic):
     _settled(qapp, st, 10.0, 20.0)
     st.refresh()
     assert all(st.plots[c]._detail_cover is None and st.plots[c].coarse_key is None for c in st.visible_channels)
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(10.0, 20.0, 800) for c in st.visible_channels), timeout=20)
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(10.0, 20.0, st.column_s()) for c in st.visible_channels), timeout=20)
 
 
 def test_a_slow_coarse_pass_is_left_to_the_debounced_timer(qapp, window, synthetic, monkeypatch):
@@ -118,7 +118,7 @@ def test_a_slow_coarse_pass_is_left_to_the_debounced_timer(qapp, window, synthet
     assert calls == []                                             # nothing on the GUI thread with the move
     assert wait_until(qapp, lambda: len(calls) >= len(st.visible_channels), timeout=5)    # the debounced pass draws it
     assert st._coarse_ms < slow                                    # measured again, smoothed towards what it really costs
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(10.0, 10.5, 800) for c in st.visible_channels), timeout=20)
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(10.0, 10.5, st.column_s()) for c in st.visible_channels), timeout=20)
 
 
 def test_a_burst_of_inputs_draws_the_coarse_picture_once_not_per_input(qapp, window, synthetic, monkeypatch):
@@ -140,7 +140,7 @@ def test_a_burst_of_inputs_draws_the_coarse_picture_once_not_per_input(qapp, win
     for _ in range(10):
         st.zoom_in()
     assert 0 < len(calls) <= 2 * len(st.visible_channels)
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(*st.view_range(), 800) for c in st.visible_channels), timeout=20)
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(*st.view_range(), st.column_s()) for c in st.visible_channels), timeout=20)
 
 
 def test_a_detail_result_for_an_older_view_is_dropped(qapp, window, synthetic):
@@ -153,5 +153,6 @@ def test_a_detail_result_for_an_older_view_is_dropped(qapp, window, synthetic):
     c = st.visible_channels[0]
     key = st.plots[c].coarse_key
     assert key is not None
-    st._on_progress(st._render_job, "render", (c, 0.0, 20.0, np.zeros(3), np.zeros(3), "envelope", 3, False))
+    st._on_progress(st._render_job, "render",
+                    channel_stack.Detail(c, 0.0, 20.0, np.zeros(3), np.zeros(3), "envelope", 0.15, 0.0, False))
     assert st.plots[c].coarse_key == key                           # the coarse picture of the current view stays

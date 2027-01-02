@@ -3,9 +3,9 @@
 * one ``ChannelPlot`` per channel in a vertical ``QSplitter`` (drag the handles to
   give a channel more height), a ``MarkerStrip`` above them with the block labels
   and comment flags;
-* the trace is a min/max envelope at pixel resolution, or the samples themselves
-  when zoomed in far enough; the first picture after a pan/zoom comes from the
-  file's block index at once, the decoded one follows from the worker thread; a decoded
+* the trace shows in every column of device pixels what the line through the samples covers
+  there (``columns.py``, ``StrokeCurve``), or is that line when zoomed in far enough; the first
+  picture after a pan/zoom comes from the file's block index at once, the decoded one follows from the worker thread; a decoded
   curve stays on screen for as long as it reaches into the view, and only the strip it
   does not reach is drawn from the index (or from the summaries decoding left behind);
 * click = cursor on every channel (the overlay of each channel shows its value),
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from functools import partial
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 import pyqtgraph as pg
@@ -31,7 +31,9 @@ import time
 from .. import perf
 from ..file import AdichtFile
 from . import lod, theme
+from .columns import PixelGrid
 from .plot_axis import MinPitchAxis, TimedAxis
+from .stroke_curve import StrokeCurve
 from .timeline import Timeline
 from .warmup import PREFETCH_SPAN, Activity, Warmer
 from .workers import JobRunner
@@ -57,6 +59,20 @@ SETTLE_GAPS = 1.5               # the view has come to rest when no move came fo
 SETTLE_MAX_MS = 200
 DETAIL_KEEP_DENSITY = 0.125     # a decoded curve stays on screen through a zoom-in until it is this coarse against the pixels
 MIN_X_RANGE_S = 0.002
+MIN_COLUMNS = 50.0              # width (px) a plot is taken to have before it has been laid out
+
+
+class Detail(NamedTuple):
+    """A decoded curve on its way from the worker to the plot of ``channel``."""
+    channel: int
+    a: float                    # the file times it spans
+    b: float
+    x: np.ndarray
+    y: np.ndarray
+    level: str
+    density: float              # pixel columns (or buckets) per second it was made for
+    column_s: float             # > 0: strokes for columns this wide, 0: points to join (lod.detail_for_range)
+    used: bool                  # it needed decoded blocks, so those next to them are worth having ready
 
 
 def _pen(colour, width: float = 1.0, style=Qt.SolidLine) -> QPen:
@@ -107,6 +123,28 @@ class ChannelViewBox(pg.ViewBox):
         super().__init__(*args, **kwargs)
         self.setMouseMode(self.PanMode)
         self.drag_selects = True
+        self._pan_rest = 0.0                    # the part of a pixel a pan has asked for and not been given yet
+
+    def column_s(self) -> float:
+        """Seconds per column of device pixels."""
+        x0, x1 = self.viewRange()[0]
+        widget = self.getViewWidget()
+        ratio = float(widget.devicePixelRatioF()) if widget is not None else 1.0
+        return (x1 - x0) / (max(MIN_COLUMNS, float(self.width())) * ratio)
+
+    def translateBy(self, t=None, x=None, y=None):
+        """A pan in time (the wheel, a drag) moves by whole device pixels and keeps the rest for the next event: what is
+        on screen moves as it is, curves and grid lines together, with nothing worked out again or rounded
+        another way.  Ranges set by number (:meth:`ChannelStack.set_range`) are never touched."""
+        if x is not None and t is None and y is None:
+            column = self.column_s()
+            want = self._pan_rest + float(x) / column
+            whole = int(round(want))
+            self._pan_rest = want - whole
+            if not whole:
+                return
+            x = whole * column
+        super().translateBy(t, x, y)
 
     def linkedViewChanged(self, view, axis):
         with perf.quiet_span("vb.linked"):
@@ -306,7 +344,8 @@ class ChannelPlot(QWidget):
         self.definition: Optional[str] = None
         self._detail_cover: Optional[tuple[float, float]] = None
         self._detail_density = 0.0
-        self.coarse_key: Optional[tuple[float, float, int]] = None   # (x0, x1, buckets) of the coarse picture on screen
+        self._column_s = 0.0
+        self.coarse_key: Optional[tuple[float, float, float]] = None   # (x0, x1, s per pixel) of the coarse picture on screen
         self._label_text = ""
         self._calc_text = ""
         self._curve_x = np.zeros(0)
@@ -336,7 +375,7 @@ class ChannelPlot(QWidget):
         self.item.setContentsMargins(0, 2, 8, 0)
         if self.is_calculated:
             self.widget.setBackground(pal["bg_calc"])
-        self.curve = pg.PlotCurveItem(pen=_pen(colour, 1.0))
+        self.curve = StrokeCurve(pen=_pen(colour, 1.0))
         self.item.addItem(self.curve)
         # the quick picture of the strip of the view that the decoded curve does not reach (see ChannelStack._draw_quick)
         self.edge = pg.PlotCurveItem(pen=_pen(colour, 1.0))
@@ -457,16 +496,18 @@ class ChannelPlot(QWidget):
 
     # -- data ----------------------------------------------------------------------
     def set_curve(self, x: np.ndarray, y: np.ndarray, level: str, cover: Optional[tuple[float, float]],
-                  density: float = 0.0) -> None:
-        """``cover`` is the file-time span the decoded curve is valid for (None for a coarse
-        picture) and ``density`` its resolution in buckets per second."""
+                  density: float = 0.0, column_s: float = 0.0) -> None:
+        """``cover`` is the file-time span a decoded curve spans (None for a coarse
+        picture), ``density`` its resolution in columns per second and ``column_s`` the width of the pixel columns it is
+        strokes for (0: points to join)."""
         self._curve_x, self._curve_y, self.level = x, y, level
         self._detail_cover = cover
         self._detail_density = density
+        self._column_s = column_s
         if cover is not None:
             self.coarse_key = None
         with perf.quiet_span("curve.set_data"):
-            self.curve.setData(x, y, connect="finite", skipFiniteCheck=False)
+            self.curve.set_curve(x, y, column_s)
         self.set_edges(np.zeros(0), np.zeros(0))
 
     def set_edges(self, x: np.ndarray, y: np.ndarray) -> None:
@@ -477,24 +518,28 @@ class ChannelPlot(QWidget):
         with perf.quiet_span("curve.set_data"):
             self.edge.setData(x, y, connect="finite", skipFiniteCheck=False)
 
-    def detail_usable(self, t0: float, t1: float, width_px: int) -> Optional[tuple[float, float]]:
-        """The span of the decoded curve when it is worth keeping on screen for the view ``[t0, t1]``: it reaches
-        into the view and is not hopelessly coarse for it (a zoom-in of more than ``1 / DETAIL_KEEP_DENSITY``)."""
+    def _is_line(self) -> bool:
+        """Whether the curve is the samples with a line between them, which is right at any zoom."""
+        return self.level == "samples" and not self._column_s
+
+    def detail_usable(self, t0: float, t1: float, column_s: float) -> Optional[tuple[float, float]]:
+        """The span of the decoded curve when it is worth keeping on screen for the view ``[t0, t1]`` with pixels
+        ``column_s`` wide: it reaches into the view and is not hopelessly coarse for it (a zoom-in of more than
+        ``1 / DETAIL_KEEP_DENSITY``)."""
         c = self._detail_cover
         if c is None or c[1] <= t0 or c[0] >= t1:
             return None
-        if self.level != "samples" and self._detail_density < DETAIL_KEEP_DENSITY * width_px / max(t1 - t0, 1e-9):
+        if not self._is_line() and self._detail_density * column_s < DETAIL_KEEP_DENSITY:
             return None
         return c
 
-    def detail_covers(self, t0: float, t1: float, width_px: int) -> bool:
-        """Whether the decoded curve already shows ``[t0, t1]`` at (nearly) pixel resolution."""
+    def detail_covers(self, t0: float, t1: float, column_s: float) -> bool:
+        """Whether the decoded curve shows ``[t0, t1]`` as it should be at pixels ``column_s`` wide: it is the
+        line through the samples, or was made for columns of just that width."""
         c = self._detail_cover
-        if c is None or c[0] > t0 or c[1] < t1:
+        if c is None or c[0] > t0 + 1e-9 or c[1] < t1 - 1e-9:
             return False
-        if self.level == "samples":
-            return True
-        return self._detail_density >= 0.9 * width_px / max(t1 - t0, 1e-9)
+        return self._is_line() or abs(self._detail_density * column_s - 1.0) < 1e-6
 
     def invalidate(self) -> None:
         self._detail_cover = None
@@ -699,6 +744,7 @@ class ChannelStack(QWidget):
         self._render_live: Optional[tuple[int, float, float]] = None   # the render job in flight: (job id, the span it decodes)
         self._held: dict[int, tuple] = {}       # decoded curves that arrived mid-move, per channel: shown with the next move
         self._last_range: Optional[tuple[float, float]] = None
+        self._pixel_grid: Optional[PixelGrid] = None   # the columns of pixels at the present zoom (see _grid)
         self._pan_dir = 0                       # +1 / -1 while the view is being panned later / earlier, 0 otherwise (a zoom, a jump)
         self._pan_speed = 0.0                   # ...and how fast, in views per second (the distance over PAN_WINDOW_S)
         self._clock = time.perf_counter         # the clock the moves are timed by (the tests set their own)
@@ -777,6 +823,7 @@ class ChannelStack(QWidget):
         self._render_live = None
         self._held = {}
         self._last_range = None
+        self._pixel_grid = None
         self._pan_dir = 0
         self._pan_speed = 0.0
         self._moves.clear()
@@ -809,6 +856,7 @@ class ChannelStack(QWidget):
             p.vb.sigSelectDrag.connect(self._on_select_drag)
             p.vb.sigContextMenu.connect(self.contextRequested)
             p.vb.sigYRangeChanged.connect(self._schedule_axis_width)
+            p.vb.sigResized.connect(self._on_resized)
             p.set_axis_width(self._axis_width)
             p.markers.set_positions(self.timeline.boundaries, [m.file_time_s for m in self.timeline.comments])
             with perf.span("stack.global_range", channel=c):
@@ -990,6 +1038,26 @@ class ChannelStack(QWidget):
         x0, x1 = m.vb.viewRange()[0]
         return float(x0), float(x1)
 
+    def column_s(self) -> float:
+        """Seconds of file time per column of device pixels."""
+        m = self._master()
+        return m.vb.column_s() if m is not None else 1.0
+
+    def _grid(self) -> PixelGrid:
+        """The columns of device pixels at the present zoom.  They begin where the view did when that zoom was set and
+        stay there while it is panned, so the curves of two passes agree to the last bit wherever they overlap."""
+        column = self.column_s()
+        grid = self._pixel_grid
+        if grid is None or abs(grid.column_s / column - 1.0) > 1e-7:
+            grid = self._pixel_grid = PixelGrid(column, self.view_range()[0])
+        return grid
+
+    def _on_resized(self, *args) -> None:
+        """Another width gives the pixels another width in time, and the curves are made for the pixels."""
+        m = self._master()
+        if m is not None and self.sender() is m.vb:
+            self._schedule_render()
+
     def set_range(self, t0: float, t1: float) -> None:
         m = self._master()
         if m is None or self.timeline is None:
@@ -1158,7 +1226,8 @@ class ChannelStack(QWidget):
         if self._hbar_busy or self.timeline is None or self._master() is None:
             return
         x0, x1 = self.view_range()
-        t0 = value / self._hbar_scale
+        column = self.column_s()                # by whole device pixels, as every pan (ChannelViewBox.translateBy)
+        t0 = x0 + round((value / self._hbar_scale - x0) / column) * column
         self.set_range(t0, t0 + (x1 - x0))
 
     # -- cursor and selection --------------------------------------------------------------
@@ -1317,22 +1386,23 @@ class ChannelStack(QWidget):
         return those channels (their decoded curve is still to come).  A channel already showing the coarse picture of
         this very view is left alone, so the picture is set once and the plot repaints once, not again when the
         debounced pass finds the same view."""
+        if not self._visible:
+            return []
         x0, x1 = self.view_range()
-        m = self._master()
-        width = max(200, int(m.vb.width())) if m is not None else 800
-        key = (x0, x1, width)
+        grid = self._grid()
+        key = (x0, x1, grid.column_s)
         pending = []
         drawn = 0
         started = time.perf_counter()
-        with perf.span("render.coarse", buckets=width) as sp:
+        with perf.span("render.coarse", buckets=grid.over(x0, x1).count) as sp:
             for c in self._visible:
                 p = self.plots[c]
-                if p.detail_covers(x0, x1, width):
+                if p.detail_covers(x0, x1, grid.column_s):
                     continue
                 pending.append(c)
                 if p.coarse_key == key:
                     continue
-                drawn += self._draw_quick(p, x0, x1, width)
+                drawn += self._draw_quick(p, x0, x1, grid)
                 p.coarse_key = key
             sp.set(channels=len(pending), span_s=float(x1 - x0))
         if drawn:                               # a pass that drew nothing says nothing about the cost
@@ -1341,24 +1411,22 @@ class ChannelStack(QWidget):
             self._coarse_end = time.perf_counter()
         return pending
 
-    def _draw_quick(self, p: ChannelPlot, x0: float, x1: float, width: int) -> int:
+    def _draw_quick(self, p: ChannelPlot, x0: float, x1: float, grid: PixelGrid) -> int:
         """The quick picture of what ``p``'s decoded curve does not show of the view, with nothing decoded for it.  A
         decoded curve that reaches into the view stays (a pan past its end, a zoom): only the strip beside it is drawn,
         on the plot's second curve.  Without such a curve the whole view is drawn from the block index, as the first
         picture always was.  Returns 1 when something was computed (0: the decoded curve spans the view as it is)."""
         f, tl = self.file, self.timeline
-        cover = p.detail_usable(x0, x1, width)
+        cover = p.detail_usable(x0, x1, grid.column_s)
         if cover is None:
-            x, y, level = lod.curve_for_range(f, tl, p.index, x0, x1, width, coarse=True)
+            x, y, level = lod.curve_for_range(f, tl, p.index, x0, x1, grid.over(x0, x1).count, coarse=True)
             p.set_curve(x, y, level, None)
             return 1
-        span = max(x1 - x0, 1e-9)
         xs, ys = [], []
         for e0, e1 in ((x0, min(cover[0], x1)), (max(cover[1], x0), x1)):
-            if e1 - e0 <= 0.5 * span / width:   # under half a pixel
+            if e1 - e0 <= 0.5 * grid.column_s:  # under half a pixel
                 continue
-            n = int(np.ceil(width * (e1 - e0) / span))
-            x, y, _ = lod.curve_for_range(f, tl, p.index, e0, e1, n, coarse=True, decode=False)
+            x, y, _ = lod.curve_for_range(f, tl, p.index, e0, e1, grid.over(e0, e1).count, coarse=True, decode=False)
             xs += [x, np.full(1, np.nan)]
             ys += [y, np.full(1, np.nan)]
         if not xs:
@@ -1375,8 +1443,7 @@ class ChannelStack(QWidget):
         if self.file is None or self.timeline is None or not self._visible:
             return
         x0, x1 = self.view_range()
-        m = self._master()
-        width = max(200, int(m.vb.width())) if m is not None else 800
+        grid = self._grid()
         f, tl = self.file, self.timeline
         span = x1 - x0
         pending = self._coarse_pass()
@@ -1387,7 +1454,7 @@ class ChannelStack(QWidget):
             # panning: the curve is wanted before the view runs off the one on screen, and further on that side
             ahead, lead = self._look_ahead()
             a0, a1 = (x0, min(tl.duration_s, x1 + span * ahead)) if self._pan_dir > 0 else (max(0.0, x0 - span * ahead), x1)
-            pending = [c for c in self._visible if not self.plots[c].detail_covers(a0, a1, width)]
+            pending = [c for c in self._visible if not self.plots[c].detail_covers(a0, a1, grid.column_s)]
             if self._pan_dir > 0:
                 lead_r = lead
             else:
@@ -1403,10 +1470,9 @@ class ChannelStack(QWidget):
         live = self._render_live
         if not settled and live is not None and live[1] <= x0 and live[2] >= x1:
             return                              # the job in flight still serves this view: let it finish
-        n = int(width * (b - a) / max(span, 1e-9))
         if self.warmer is not None:
             self.warmer.set_view(0.5 * (x0 + x1), list(self._visible))     # the sweep starts where the user is looking
-        self._render_job = self.runner.submit("render", partial(_render_job, f, tl, list(pending), a, b, n))
+        self._render_job = self.runner.submit("render", partial(_render_job, f, tl, list(pending), a, b, grid.over(a, b)))
         self._render_live = (self._render_job, a, b)
 
     def _on_progress(self, job_id: int, kind: str, payload) -> None:
@@ -1417,7 +1483,7 @@ class ChannelStack(QWidget):
         if self._timer.isActive():
             # the view is moving: a curve set now would repaint its plot between two moves.  It is kept and goes on
             # screen in the turn of the next move, or with the pass that follows the last one (at most the debounce later)
-            self._held[payload[0]] = payload
+            self._held[payload.channel] = payload
             return
         self._show_result(payload, fit=True)
 
@@ -1427,10 +1493,10 @@ class ChannelStack(QWidget):
             for payload in held.values():
                 self._show_result(payload, fit)
 
-    def _show_result(self, payload, fit: bool) -> None:
+    def _show_result(self, payload: Detail, fit: bool) -> None:
         """Put a decoded curve from the worker on screen, unless the view has left it behind.  ``fit`` lets the
         auto-zoom fit the y-axis to it (not while the view is moving: the pass after the last move fits them all)."""
-        c, a, b, x, y, level, n, used = payload
+        c, a, b = payload.channel, payload.a, payload.b
         x0, x1 = self.view_range()
         if not 0 <= c < len(self.plots):
             return
@@ -1446,16 +1512,15 @@ class ChannelStack(QWidget):
                 perf.count("render.result_stale")
                 return
         with perf.quiet_span("stack.on_progress"):    # a decoded curve from the worker, on the GUI thread
-            p.set_curve(x, y, level, (a, b), n / max(b - a, 1e-9))
+            p.set_curve(payload.x, payload.y, payload.level, (a, b), payload.density, payload.column_s)
             if not covers and c in self._visible:
-                m = self._master()
-                width = max(200, int(m.vb.width())) if m is not None else 800
-                self._draw_quick(p, x0, x1, width)
-                p.coarse_key = (x0, x1, width)
+                grid = self._grid()
+                self._draw_quick(p, x0, x1, grid)
+                p.coarse_key = (x0, x1, grid.column_s)
             if (self._auto_zoom and fit and c in self._visible) or c in self._y_unset:
                 self._y_unset.discard(c)
                 p.auto_y()                          # the decoded curve replaces the coarse one: fit to that
-        if used:                                    # it needed decoded samples: the blocks next to them are worth having ready
+        if payload.used:                            # it needed decoded samples: the blocks next to them are worth having ready
             self._request_prefetch(c, a, b, x0, x1)
 
     def _on_done(self, job_id: int, kind: str, result, error) -> None:
@@ -1518,23 +1583,23 @@ class ChannelStack(QWidget):
         self._schedule_render()
 
 
-def _render_job(f: AdichtFile, tl: Timeline, channels: list[int], a: float, b: float, n: int, stale, report):
+def _render_job(f: AdichtFile, tl: Timeline, channels: list[int], a: float, b: float, grid: PixelGrid, stale, report):
     """The worker's pass: one decoded curve per channel, reported as it is done.  Returns the number of channels and
     the seconds the pass took (None when a newer job made it stale)."""
     started = time.perf_counter()
     for c in channels:
         if stale():
             return None
-        with perf.span("render.detail", channel=c, buckets=int(n), span_s=float(b - a)) as sp:
+        with perf.span("render.detail", channel=c, buckets=grid.count, span_s=float(b - a)) as sp:
             # the counters are the file's, so the delta also holds anything the GUI thread decoded meanwhile
             h0, m0 = f.cache_stats()
             r0 = f.thread_block_requests()
-            x, y, level = lod.curve_for_range(f, tl, c, a, b, n, coarse=False, stale=stale)
+            x, y, level, column_s = lod.detail_for_range(f, tl, c, grid, stale=stale)
             h1, m1 = f.cache_stats()
             used = f.thread_block_requests() > r0   # this pass asked for decoded blocks (not the block index or the summaries)
             if perf.enabled():
                 sp.set(decoded_blocks=m1 - m0, cache_hits=h1 - h0, level=level, points=len(x))
         if stale():
             return None
-        report((c, a, b, x, y, level, n, used))
+        report(Detail(c, a, b, x, y, level, 1.0 / grid.column_s, column_s, used))
     return len(channels), time.perf_counter() - started

@@ -27,10 +27,6 @@ def long_doc(tmp_path_factory):
     return str(path)
 
 
-def _width(st) -> int:
-    return max(200, int(st._master().vb.width()))
-
-
 def _open(qapp, window, path, t0, t1):
     """The file open, its background decoding off (the tests decide what has been decoded) and ``[t0, t1]`` decoded."""
     window.open_file_sync(path)
@@ -38,7 +34,7 @@ def _open(qapp, window, path, t0, t1):
     window.act_warmup.setChecked(False)
     st.warmer.prefetch_idle_s = 1e9
     st.set_range(t0, t1)
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(t0, t1, _width(st)) for c in st.visible_channels), timeout=20)
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(t0, t1, st.column_s()) for c in st.visible_channels), timeout=20)
     pump(qapp, 0.3)
     st._coarse_ms, st._coarse_end = 0.0, 0.0        # (a cold first pass on a busy machine may have been slow)
     return st
@@ -46,7 +42,7 @@ def _open(qapp, window, path, t0, t1):
 
 def _payload(c, a, b, n=4000, value=0.0):
     x = np.linspace(a, b, n)
-    return c, a, b, x, np.full(n, value), "envelope", n, False
+    return channel_stack.Detail(c, a, b, x, np.full(n, value), "envelope", n / (b - a), 0.0, False)
 
 
 def test_a_pan_past_the_decoded_curve_keeps_it_and_draws_only_the_strip(qapp, window, long_doc, monkeypatch):
@@ -75,7 +71,7 @@ def test_a_pan_past_the_decoded_curve_keeps_it_and_draws_only_the_strip(qapp, wi
     # one quick curve per channel, for the strip alone, told not to decode
     assert sorted(calls) == [(c, pytest.approx(125.0), pytest.approx(128.0), False) for c in st.visible_channels]
     # the worker's curve then replaces both
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(108.0, 128.0, _width(st)) for c in st.visible_channels),
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(108.0, 128.0, st.column_s()) for c in st.visible_channels),
                       timeout=20)
     assert all(len(st.plots[c]._edge_x) == 0 and st.plots[c].coarse_key is None for c in st.visible_channels)
 
@@ -99,7 +95,7 @@ def test_the_strip_is_drawn_from_the_summaries_of_blocks_decoded_before(qapp, wi
     st.set_range(120.0, 140.0)                      # 125 to 140 s: blocks 7 (decoded for the margin) and 8 (not)
     ey = p._edge_y[np.isfinite(p._edge_x) & (p._edge_x > 130.0)]
     assert len(np.unique(ey)) <= 2                  # block 8 as the block index has it: one min and one max
-    assert wait_until(qapp, lambda: p.detail_covers(120.0, 140.0, _width(st)), timeout=20)
+    assert wait_until(qapp, lambda: p.detail_covers(120.0, 140.0, st.column_s()), timeout=20)
     pump(qapp, 0.2)
     st._coarse_ms, st._coarse_end = 0.0, 0.0
     stats = st.file.cache_stats()
@@ -124,15 +120,15 @@ def test_a_zoom_in_keeps_the_decoded_curve_until_it_is_far_too_coarse(qapp, wind
     cover, cx = p._detail_cover, p._curve_x
     st.set_range(107.0, 112.0)                      # four times closer: the curve is a little soft, and stays
     assert calls == [] and p._detail_cover == cover and p._curve_x is cx and len(p._edge_x) == 0
-    assert not p.detail_covers(107.0, 112.0, _width(st))            # ...until the worker's sharper one arrives
-    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(107.0, 112.0, _width(st)) for c in st.visible_channels),
+    assert not p.detail_covers(107.0, 112.0, st.column_s())            # ...until the worker's sharper one arrives
+    assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(107.0, 112.0, st.column_s()) for c in st.visible_channels),
                       timeout=20)
     pump(qapp, 0.2)
     st._coarse_ms, st._coarse_end = 0.0, 0.0
     cover = p._detail_cover
     st.set_range(109.0, 109.2)                      # twenty-five times closer: the quick picture of the view instead
     assert sorted(calls) == sorted(st.visible_channels) and p._detail_cover is None
-    assert p.detail_usable(109.0, 109.2, _width(st)) is None
+    assert p.detail_usable(109.0, 109.2, st.column_s()) is None
 
 
 def test_a_steady_scroll_keeps_its_decoded_curves(qapp, window, long_doc):
@@ -146,9 +142,10 @@ def test_a_steady_scroll_keeps_its_decoded_curves(qapp, window, long_doc):
         vb.pan_fraction(0.005)
         pump(qapp, 0.012)
         x0, x1 = st.view_range()
-        covered.append(all(st.plots[c].detail_covers(x0, x1, _width(st)) for c in st.visible_channels))
+        covered.append(all(st.plots[c].detail_covers(x0, x1, st.column_s()) for c in st.visible_channels))
         jobs_mid_move = st._render_job - first_job
-    assert st.view_range()[0] == pytest.approx(115.0)               # well past the 5 s of margin it began with
+    # well past the 5 s of margin it began with, and where 150 steps of half a percent lead, to the pixel
+    assert st.view_range()[0] == pytest.approx(115.0, abs=st.column_s())
     assert jobs_mid_move >= 1                                       # decoded while moving, not after
     assert sum(covered) >= 0.9 * len(covered), covered              # (a stalled test machine may miss a step or two)
     for c in st.visible_channels:                                   # and what was not covered was only ever a strip
@@ -165,7 +162,7 @@ def test_a_pass_made_while_panning_asks_ahead_and_lets_a_serving_job_finish(qapp
     st._render_now(settled=False)                   # a pass while panning does: the curve ends 2.6 s ahead (under 15 %)
     assert st._render_job != job
     _, a, b = st._render_live
-    assert (a, b) == pytest.approx((102.4 - 5.0, 122.4 + 10.0))     # the usual margin behind, twice that ahead
+    assert (a, b) == pytest.approx((102.4 - 5.0, 122.4 + 10.0), abs=st.column_s())     # the usual margin behind, twice that ahead
     job = st._render_job
     st._master().vb.pan_fraction(0.01)
     st._render_now(settled=False)
@@ -281,7 +278,7 @@ def test_the_speed_of_a_pan_is_the_distance_over_a_while_not_the_last_move(qapp,
     c.pan(st, -0.01, 0.030)
     assert st._pan_dir == -1 and st._pan_speed == 0.0 and st._move_gap > 0.02
     c.pan(st, -0.02, 0.030)
-    assert st._pan_speed == pytest.approx(0.02 / 0.030, rel=0.01)
+    assert st._pan_speed == pytest.approx(0.02 / 0.030, rel=0.03)               # (a pan goes by whole pixels)
     # a zoom has no direction and no speed
     c.t += 0.030
     st.zoom_in()
@@ -302,7 +299,7 @@ def test_a_fast_pan_asks_further_ahead(qapp, window, long_doc):
     for _ in range(10):
         c.pan(st, 0.05, 0.016)                      # three views per second
     ahead, lead = st._look_ahead()
-    assert ahead == pytest.approx(3.125 * (0.15 + 2 * 0.016 + 0.03), rel=0.02) and lead == pytest.approx(2 * ahead)
+    assert ahead == pytest.approx(3.125 * (0.15 + 2 * 0.016 + 0.03), rel=0.03) and lead == pytest.approx(2 * ahead)
     st._render_live = None
     st._render_now(settled=False)
     x0, x1 = st.view_range()

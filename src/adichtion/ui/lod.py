@@ -11,12 +11,15 @@ show first while the worker decodes the real thing.
 """
 from __future__ import annotations
 
-from typing import Optional
+from functools import partial
+from typing import Iterator, Optional
 
 import numpy as np
 
 from ..blocks import BLOCK_TICKS
-from ..file import AdichtFile
+from ..file import SUMMARY_BUCKETS, SUMMARY_CELLS, AdichtFile, Record
+from . import columns
+from .columns import CELLS_PER_COLUMN, PixelGrid
 from .timeline import Timeline
 
 
@@ -24,11 +27,15 @@ from .timeline import Timeline
 # at most n_buckets / COARSE_WHOLE_BUCKETS such records fit a view, so the ones left to the per-record path are few
 COARSE_WHOLE_BUCKETS = 8
 # ...and it leaves at most this many records per curve to the block summaries: a record drawn with storage blocks
-# COARSE_SUMMARY_PX buckets (pixels) wide or more, where the index shows as steps and the summaries are 32 times
+# COARSE_SUMMARY_PX buckets (pixels) wide or more, where the index shows as steps and the summaries are 32 to 512 times
 # finer.  More records than that, or narrower blocks, stay with the table (0.1 ms per curve; the summaries cost up
 # to 0.5 ms for a view of 450 blocks)
 COARSE_SUMMARY_RECORDS = 12
 COARSE_SUMMARY_PX = 4
+# a column of pixels that holds fewer samples than this shows the line between them, drawn through the samples themselves
+LINE_SAMPLES_PER_COLUMN = 0.25
+# more records than this in the view are narrower than a dozen pixels each and take the one pass over the block table
+STROKE_RECORDS = 200
 
 
 def interleave(t: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -251,7 +258,7 @@ def _from_index(f: AdichtFile, timeline: Timeline, channel: int, rec: np.ndarray
         ok &= first[rec + 1] > first[rec]               # the channel has data in the record
     if coarse and ok.any():
         # storage blocks several pixels wide: the index would draw each block as one step, the summaries of the
-        # blocks decoded before (the view's neighbours, or the whole file once it is indexed) are 32 times finer
+        # blocks decoded before (the view's neighbours, or the whole file once it is indexed) are far finer
         fine = np.flatnonzero(ok & (covered * COARSE_SUMMARY_PX <= n_part * width))
         if 0 < len(fine) <= COARSE_SUMMARY_RECORDS:
             for i in fine:
@@ -315,3 +322,110 @@ def interval_stats(f: AdichtFile, timeline: Timeline, channel: int, t0: float, t
     if count == 0 or not np.isfinite(lo):
         return {"min": None, "max": None, "mean": None, "n": 0, "decoded": decoded}
     return {"min": lo, "max": hi, "mean": (total / count) if decoded else None, "n": count, "decoded": decoded}
+
+
+# -- the decoded curve: one stroke per column of pixels ------------------------------------------------------------
+
+def detail_for_range(f: AdichtFile, timeline: Timeline, channel: int, grid: PixelGrid,
+                     stale=None) -> tuple[np.ndarray, np.ndarray, str, float]:
+    """``(x, y, level, column_s)``: the curve the plots show of ``channel`` over the columns of ``grid``.
+
+    With ``column_s`` (the grid's) the points are strokes, two per column of pixels, which show in each column exactly
+    what the line through the samples covers there (``columns.py``): worked out from the samples, or from the cells of the
+    blocks' summaries where eight or more of them go into a column.  ``level`` is ``"samples"`` when that is no more than
+    two samples per column and ``"envelope"`` otherwise.  With ``column_s`` 0 they are points to join:
+    the samples, where there are few enough for the line between them to be what one sees, or the
+    envelope of :func:`curve_for_range` for a view so wide that the block index has to do until every block has been
+    summarised, and for one of hundreds of records."""
+    a, b = grid.span
+    w = grid.column_s
+    rec = f.records[f.first_record(channel)]
+    srate, width_s = rec.sample_rate_hz(channel), rec.block_width_ticks(channel) / rec.tick_rate_hz
+    many = int(np.searchsorted(timeline.starts, b)) - int(np.searchsorted(timeline.stops, a)) > STROKE_RECORDS
+    if many or w * srate <= LINE_SAMPLES_PER_COLUMN:
+        return *_joined(f, timeline, channel, grid, stale), 0.0
+    for per_block in (SUMMARY_BUCKETS, SUMMARY_CELLS):              # the widest pieces that are narrow enough
+        if w * per_block >= CELLS_PER_COLUMN * width_s:
+            missing = _not_summarised(f, timeline, channel, a, b)
+            if missing and w >= width_s / 4:
+                return *_joined(f, timeline, channel, grid, stale), 0.0      # the block index, as long as it has to do
+            for r, block in missing:                                # decoding a block leaves its summary
+                if stale is not None and stale():
+                    break
+                f.decode_block(r, block, channel)
+            parts = [_from_summary(f, r, channel, start - grid.phase, rate, grid, per_block == SUMMARY_CELLS)
+                     for r, start, rate, _n in _records(f, timeline, channel, a, b)]
+            return *columns.curve(parts, grid), "envelope", w
+    parts = []
+    for r, start, rate, n in _records(f, timeline, channel, a, b):
+        if stale is not None and stale():
+            break
+        rec = f.records[r]
+        parts.append(columns.from_samples(partial(_stored, rec, channel), partial(rec.convert, channel),
+                                          start - grid.phase, rate, n, grid))
+    return *columns.curve(parts, grid), "samples" if w * srate <= 2.0 else "envelope", w
+
+
+def _joined(f: AdichtFile, timeline: Timeline, channel: int, grid: PixelGrid, stale) -> tuple[np.ndarray, np.ndarray, str]:
+    a, b = grid.span
+    return curve_for_range(f, timeline, channel, max(0.0, a), min(timeline.duration_s, b), grid.count, stale=stale)
+
+
+def _records(f: AdichtFile, timeline: Timeline, channel: int, a: float, b: float) -> Iterator[tuple[int, float, float, int]]:
+    """``(record, file time of its start, sample rate, samples)`` of the records in ``[a, b]`` that store ``channel``."""
+    for r in range(int(np.searchsorted(timeline.stops, a, side="right")), int(np.searchsorted(timeline.starts, b, side="left"))):
+        rec = f.records[r]
+        rate, n = rec.sample_rate_hz(channel), rec.n_samples(channel)
+        if rate > 0 and n > 0:
+            yield r, float(timeline.starts[r]), rate, n
+
+
+def _blocks_within(f: AdichtFile, record: int, channel: int, rate: float, t0: float, t1: float) -> range:
+    """The channel's blocks that hold samples between ``t0`` and ``t1`` (s from the record's start)."""
+    bounds = f.index.sample_bounds(record, channel)
+    first = max(0, int(np.searchsorted(bounds, t0 * rate, side="right")) - 1)
+    return range(first, max(first, min(len(bounds) - 1, int(np.searchsorted(bounds, t1 * rate, side="left")))))
+
+
+def _not_summarised(f: AdichtFile, timeline: Timeline, channel: int, a: float, b: float) -> list[tuple[int, int]]:
+    """The blocks of ``channel`` in ``[a, b]`` that have never been decoded: ``(record, block)``."""
+    out: list[tuple[int, int]] = []
+    for r, start, rate, _n in _records(f, timeline, channel, a, b):
+        blocks = _blocks_within(f, r, channel, rate, a - start, b - start)
+        store = f.summary_store(r, channel)
+        out += [(r, k) for k in blocks] if store is None else [(r, blocks.start + int(k)) for k in
+                                                               np.flatnonzero(~store.have[blocks.start:blocks.stop])]
+    return out
+
+
+def _from_summary(f: AdichtFile, record: int, channel: int, start: float, rate: float, grid: PixelGrid, fine: bool):
+    """A record's strokes from the summaries of its blocks (``start``: where it begins, relative to the phase)."""
+    store = f.summary_store(record, channel)
+    if store is None:
+        return None
+    w = grid.column_s
+    blocks = np.asarray(_blocks_within(f, record, channel, rate, grid.first * w - start, grid.stop * w - start), dtype=np.int64)
+    blocks = blocks[store.have[blocks]]                             # (all of them, unless the job was cut short)
+    if not len(blocks):
+        return None
+    begin, _end, lo, hi = store.spread(blocks, fine)
+    return columns.from_cells(begin / rate + start, lo, hi, partial(f.records[record].convert, channel), grid)
+
+
+def _stored(rec: Record, channel: int, first: int, last: int) -> np.ndarray:
+    """The stored samples ``[first, last)``, with NaN for those of a block the file does not hold (a Mac document may
+    leave a block of a channel out), so that the ones after it keep their place."""
+    raw = rec._read_samples(channel, first, last)
+    if len(raw) == last - first:
+        return raw
+    out = np.full(last - first, np.nan)
+    bounds = rec.file.index.sample_bounds(rec.index, channel)
+    for block in range(max(0, int(np.searchsorted(bounds, first, side="right")) - 1), len(bounds) - 1):
+        b0 = int(bounds[block])
+        if b0 >= last:
+            break
+        data = rec.file.decode_block(rec.index, block, channel)
+        i, j = max(first, b0), min(last, b0 + len(data))
+        if j > i:
+            out[i - first:j - first] = data[i - b0:j - b0]
+    return out
