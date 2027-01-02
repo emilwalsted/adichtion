@@ -25,7 +25,8 @@ Commit the three together (`Release X.Y.Z`).
 
 ## 2. Check
 
-- `pytest` green locally (unit, synthetic round-trips, headless viewer tests).
+- `python scripts/tests_as_on_github.py` green locally (unit, synthetic round-trips, headless viewer tests, all in one
+  process as on GitHub, and twice more as on other computers).
 - The *Tests* workflow green on the release commit: three OSes with Python 3.11 and 3.12, and once more on macOS with
   the packages of the dmg, which differ from the ones pip picks there (`docs/beslutninger.md` 2027-01-01). To run the
   suite on an app that is already built, use a Python 3.12 that has only pytest and hypothesis:

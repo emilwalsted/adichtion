@@ -2,6 +2,25 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
+## 2027-01-02 (8) — Before a push the tests are run as on GitHub
+
+Emil's wish, after five tests of the viewer had passed on the Mac, where the suite was run in parts side by side, and failed on
+GitHub. A sixth failed on the Mac's slow cores. The viewer was right each time. The tests leaned on the computer they were
+written on.
+
+- **On the width of its letters** (two tests), **on the wheel events of macOS** (one), and **on its speed** (three): on how far
+  the background had come by the time the test looked.
+- **`scripts/tests_as_on_github.py`** runs the whole suite in one process, as `tests.yml` does, three times side by side: as it
+  is; with `--elsewhere`, which is narrower letters, the wheel of another system, and on a Mac the slow cores alone; and with
+  `--squares`. On the old tests it finds four of the five that failed on GitHub, and the sixth. The fifth is a race that did
+  not show. It takes about 11 minutes on the Mac.
+- **`--squares` is for the Windows jobs.** Without a screen Qt finds no font on those computers, and draws every letter as a
+  square, as wide as the font is high. (Found in the figures of RespMech's CI, which come out the same to the pixel with such
+  a font.) `tests/ui/squares.ttf` has that one glyph. One test was still wrong with it after the five were mended: it asked
+  for the units of a narrow table to be in full sight beside the longest number.
+- **The viewer tests wait with `helpers.at_rest`** before they change something under the view: until no pass is due, the
+  worker is done and the axes have found their width.
+
 ## 2027-01-02 (7) — An export no longer takes the viewer down
 
 The app could crash right after an export: about once in 200 in a stress test, which took down four processes of four.

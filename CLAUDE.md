@@ -131,6 +131,12 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
 
 - LabChart's "block" = this library's `Record` (following the ADI SDK); the
   16000-tick storage chunks are "blocks" here. Don't mix the two in the UI.
+- **Before every push: `python scripts/tests_as_on_github.py`** (about 11 min on a Mac). It runs the whole suite in one
+  process, as GitHub does, three times at once: as it is, as on another computer (`pytest --elsewhere`: narrower letters and
+  the wheel of another system; on a Mac with the slow cores alone), and with the letters of GitHub's Windows computers
+  (`--squares`). Running parts of the suite side by side is for the work in between. A test never counts on a job of a
+  worker being done, on a fixed time or on the width of a text: the viewer tests wait with `helpers.at_rest` and measure with
+  the font they have (`docs/beslutninger.md` 2027-01-02 (8)).
 - `pytest` takes a few minutes with the viewer tests (about 3½ min for the whole
   suite on a 4-core Linux machine, measured 2026-11-15). The integration tests need `ADICHTION_SAMPLES` pointing at
   a folder with real files (they skip otherwise); the inference one takes a

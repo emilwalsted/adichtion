@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,12 +40,31 @@ def _clean_settings():
 
 
 @pytest.fixture(scope="session")
-def qapp():
+def qapp(request):
+    from PySide6.QtGui import QFont, QFontDatabase
     from PySide6.QtWidgets import QApplication
     from adichtion.ui import theme
     app = QApplication.instance() or QApplication([])
     theme.apply_theme(app)
+    if request.config.getoption("--elsewhere"):
+        font = app.font()
+        font.setLetterSpacing(QFont.AbsoluteSpacing, -2.0)      # (they are 8 wide on average)
+        app.setFont(font)
+    if request.config.getoption("--squares"):
+        # without a screen Qt finds no font there and draws every letter as a square; squares.ttf has nothing else
+        squares = QFontDatabase.addApplicationFont(os.path.join(os.path.dirname(__file__), "squares.ttf"))
+        font = app.font()
+        font.setFamily(QFontDatabase.applicationFontFamilies(squares)[0])
+        app.setFont(font)
     yield app
+
+
+@pytest.fixture(autouse=True)
+def _wheel_of_another_system(request, monkeypatch):
+    """With ``--elsewhere``: a swipe is read as on a system that is not this one."""
+    if request.config.getoption("--elsewhere"):
+        from adichtion.ui import channel_stack
+        monkeypatch.setattr(channel_stack, "sys", SimpleNamespace(platform="linux" if sys.platform == "darwin" else "darwin"))
 
 
 @pytest.fixture
