@@ -15,15 +15,16 @@
 """
 from __future__ import annotations
 
+import math
 from collections import deque
 from functools import partial
 from typing import NamedTuple, Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPen
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QScrollArea, QScrollBar, QSizePolicy, QSplitter, QToolButton, QVBoxLayout,
+from PySide6.QtWidgets import (QGraphicsItem, QGraphicsScene, QHBoxLayout, QLabel, QScrollArea, QScrollBar, QSizePolicy, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
 import time
@@ -213,6 +214,65 @@ def _line_heights(x: np.ndarray, y: np.ndarray, at: tuple[float, ...]) -> list[f
     return out
 
 
+class OnePaint(QObject):
+    """One paint and one flush of the window per move.
+
+    Every plot is a scene of its own, and a scene with something to repaint has the whole window painted and flushed at
+    once: a move of nine channels reached the screen in ten rounds, one plot after the other.  So the stack holds its
+    updates back while a move is handled (:meth:`hold`).  An event that is posted twice, and so comes after the
+    updates the scenes have queued meanwhile, lets go of them and paints the window there and then; left to
+    the event loop, the next input in the queue would hold them back again, and nothing would be drawn."""
+
+    _RELEASE = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self, widget: QWidget):
+        super().__init__(widget)
+        self.widgets = [widget]                 # what moves with the view: the stack, and the window's read-out of it
+        self._held: list[QWidget] = []
+        self._second = False
+
+    def hold(self) -> None:
+        if self._held:
+            return                              # several moves in one turn of the event loop: one release
+        self._held = [w for w in self.widgets if w.updatesEnabled()]
+        for w in self._held:
+            w.setUpdatesEnabled(False)
+        self._second = False
+        if self._held:
+            QCoreApplication.postEvent(self, QEvent(self._RELEASE))
+
+    def release(self) -> None:
+        """Let go at once (also when nothing is held back)."""
+        held, self._held = self._held, []
+        for w in held:
+            w.setUpdatesEnabled(True)
+
+    def event(self, ev) -> bool:
+        if ev.type() != self._RELEASE:
+            return super().event(ev)
+        if not self._second:
+            self._second = True
+            QCoreApplication.postEvent(self, QEvent(self._RELEASE))
+        elif self._held:
+            window = self._held[0].window()
+            self.release()
+            QCoreApplication.sendPostedEvents(window, QEvent.UpdateRequest.value)
+        return True
+
+
+def _spare_the_scene(view: pg.PlotWidget) -> None:
+    """Less for Qt to go through in every repaint of a plot, with the same pixels: no index of the items' places (there
+    is a handful of them, and they all move), no painting of items that never draw, and nothing of the window drawn
+    underneath a viewport that fills its background itself."""
+    view.scene().setItemIndexMethod(QGraphicsScene.NoIndex)
+    item = view.getPlotItem()
+    for it in (item, item.vb, item.vb.childGroup):
+        it.setFlag(QGraphicsItem.ItemHasNoContents, True)
+    viewport = view.viewport()
+    viewport.setAttribute(Qt.WA_OpaquePaintEvent, True)
+    viewport.setAutoFillBackground(False)
+
+
 class ChannelPlotWidget(pg.PlotWidget):
     """A PlotWidget whose sideways wheel (a trackpad swipe, a tilt wheel) pans the time axis."""
 
@@ -287,8 +347,21 @@ class MarkersItem(pg.GraphicsObject):
                 p.drawLine(QPointF(x, top), QPointF(x, bottom))
 
 
+def _changed(a: Optional[tuple[float, float]], b: Optional[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The stretches where two intervals (or None) differ, their ends included."""
+    if a == b:
+        return []
+    if a is None or b is None:
+        return [a or b]
+    if a[1] < b[0] or b[1] < a[0]:
+        return [a, b]
+    return [(min(p, q), max(p, q)) for p, q in zip(a, b) if p != q]
+
+
 class CursorItem(pg.GraphicsObject):
     """The cursor line and the selected interval, full height whatever the y-zoom."""
+
+    AIR = 3.0                                   # px repainted on each side of a line (the pen is 1.4 wide)
 
     def __init__(self, pal: dict):
         super().__init__()
@@ -298,10 +371,31 @@ class CursorItem(pg.GraphicsObject):
         self._edge = _pen(pal["selection_edge"], 1.0)
         self._brush = QBrush(QColor(*pal["selection"]))
         self.setZValue(20)
+        self.setVisible(False)                  # nothing to show yet
 
     def set(self, cursor: Optional[float], selection: Optional[tuple[float, float]]) -> None:
+        """Repaints only the strips of the plot that the cursor and the ends of the interval left and reached."""
+        was = self._cursor, self._sel
+        if (cursor, selection) == was:
+            return
         self._cursor, self._sel = cursor, selection
-        self.update()
+        shown = cursor is not None or selection is not None
+        if shown != self.isVisible():
+            self.setVisible(shown)              # (nothing to show: no part in the repaints)
+        vb, view = self.getViewBox(), self.getViewWidget()
+        if vb is None or view is None or not view.isVisible():
+            return                              # painted in full when it is shown
+        strips = _changed(was[1], selection)
+        if cursor != was[0]:
+            strips += [(t, t) for t in (was[0], cursor) if t is not None]
+        r, (x0, x1) = vb.sceneBoundingRect(), vb.viewRange()[0]
+        scale = r.width() / max(x1 - x0, 1e-12)
+        top, height = math.floor(r.top()) - 1, math.ceil(r.height()) + 3
+        for a, b in strips:
+            a = max(r.left() - self.AIR, r.left() + (a - x0) * scale - self.AIR)
+            b = min(r.right() + self.AIR, r.left() + (b - x0) * scale + self.AIR)
+            if b > a:
+                view.viewport().update(QRect(math.floor(a), top, math.ceil(b) - math.floor(a), height))
 
     def dataBounds(self, ax, frac=1.0, orthoRange=None):
         return None
@@ -375,10 +469,12 @@ class ChannelPlot(QWidget):
         self.item.setContentsMargins(0, 2, 8, 0)
         if self.is_calculated:
             self.widget.setBackground(pal["bg_calc"])
+        _spare_the_scene(self.widget)
         self.curve = StrokeCurve(pen=_pen(colour, 1.0))
         self.item.addItem(self.curve)
         # the quick picture of the strip of the view that the decoded curve does not reach (see ChannelStack._draw_quick)
         self.edge = pg.PlotCurveItem(pen=_pen(colour, 1.0))
+        self.edge.setVisible(False)             # (an item with nothing to show is hidden, which spares its share of every repaint)
         self.item.addItem(self.edge)
         self.zero = pg.InfiniteLine(pos=0, angle=0, pen=_pen(pal["zero_line"], 1.0, Qt.DashLine), movable=False)
         self.zero.setZValue(-10)
@@ -421,7 +517,7 @@ class ChannelPlot(QWidget):
         self.btn_y_auto.clicked.connect(self.auto_y)
         self.vb.sigXRangeChanged.connect(self._count_x_range)
         self.set_value(None)
-        self.set_definition(None)
+        self.set_definition(None)                   # (places the overlays)
 
     @staticmethod
     def _count_x_range(*args) -> None:
@@ -461,21 +557,25 @@ class ChannelPlot(QWidget):
 
     def _place_overlays(self) -> None:
         x = self.axis_width + 8
-        limit = max(120, int(self.widget.width() * 0.62))
         if self.units:                                # a rotated unit needs the row's height; hide it when squeezed
             left = self.item.getAxis("left")
-            needed = QFontMetrics(left.font()).horizontalAdvance(self.units) + 20
-            left.showLabel(self.widget.height() >= needed)
-        for lbl, full in ((self.label, self._label_text), (self.calc_label, self._calc_text)):
-            fm = lbl.fontMetrics()
-            lbl.setText(fm.elidedText(full, Qt.ElideRight, limit))
-            lbl.adjustSize()
+            shown = self.widget.height() >= QFontMetrics(left.font()).horizontalAdvance(self.units) + 20
+            if left.label.isVisible() != shown:
+                left.showLabel(shown)                 # (makes the axis work its ticks out again, so only when it changes)
+        self._fit(self.label, self._label_text)
+        self._fit(self.calc_label, self._calc_text)
         self.label.move(x, 4)
         self.calc_label.move(x, 4 + self.label.height() + 2)
         self.buttons.adjustSize()
         self.buttons.move(max(x, self.widget.width() - self.buttons.width() - 12), 4)
-        for w in (self.label, self.calc_label, self.buttons):
-            w.raise_()
+        # (children made after the plot's viewport lie above it: raising them repainted all three every time)
+
+    def _fit(self, label: QLabel, full: str) -> None:
+        """The text with its end cut off where the plot is too narrow for it."""
+        text = label.fontMetrics().elidedText(full, Qt.ElideRight, max(120, int(self.widget.width() * 0.62)))
+        if text != label.text():
+            label.setText(text)
+            label.adjustSize()
 
     # -- text ---------------------------------------------------------------------
     def set_value(self, value: Optional[float]) -> None:
@@ -484,8 +584,9 @@ class ChannelPlot(QWidget):
             base += f"   {self.units}"
         if value is not None and np.isfinite(value):
             base += f"      {value:.5g}" + (f" {self.units}" if self.units else "")
-        self._label_text = base
-        self._place_overlays()
+        if base != self._label_text:
+            self._label_text = base
+            self._fit(self.label, base)
 
     def set_definition(self, text: Optional[str]) -> None:
         self.definition = text
@@ -517,6 +618,7 @@ class ChannelPlot(QWidget):
         self._edge_x, self._edge_y = x, y
         with perf.quiet_span("curve.set_data"):
             self.edge.setData(x, y, connect="finite", skipFiniteCheck=False)
+        self.edge.setVisible(len(x) > 0)
 
     def _is_line(self) -> bool:
         """Whether the curve is the samples with a line between them, which is right at any zoom."""
@@ -600,6 +702,7 @@ class MarkerStrip(pg.PlotWidget):
         item.hideAxis("left")
         item.hideAxis("bottom")
         item.setContentsMargins(theme.PLOT_AXIS_WIDTH, 0, 8, 0)
+        _spare_the_scene(self)
         self.vb.setMouseEnabled(x=False, y=False)
         self.vb.disableAutoRange()
         self.vb.setYRange(0, 1, padding=0)
@@ -756,6 +859,7 @@ class ChannelStack(QWidget):
         self._coarse_end = 0.0                  # when the last coarse pass finished (perf_counter)
         self._coarse_ms = 0.0                   # smoothed duration of a coarse pass (decides whether one runs with the move)
         self._axis_width = theme.PLOT_AXIS_WIDTH
+        self.one_paint = OnePaint(self)
         self._drag_anchor: Optional[float] = None
         self._pal = theme.plot_palette()
         self.runner = JobRunner(self)
@@ -1148,6 +1252,7 @@ class ChannelStack(QWidget):
 
     def _on_x_range(self, *args) -> None:
         perf.count("signal.x_range")                   # the master's signal: one per move (the linked views follow it)
+        self.one_paint.hold()
         with perf.quiet_span("stack.x_range"):
             x0, x1 = self.view_range()
             self._note_move(x0, x1)

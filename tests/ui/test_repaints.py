@@ -156,3 +156,140 @@ def test_a_detail_result_for_an_older_view_is_dropped(qapp, window, synthetic):
     st._on_progress(st._render_job, "render",
                     channel_stack.Detail(c, 0.0, 20.0, np.zeros(3), np.zeros(3), "envelope", 0.15, 0.0, False))
     assert st.plots[c].coarse_key == key                           # the coarse picture of the current view stays
+
+
+# -- one paint of the window per move, and only the strips the cursor touched --------------------------------------
+
+class _Paints:
+    """Counts the paint events of the plots' viewports, and their regions."""
+
+    def __init__(self, st, monkeypatch):
+        self.seen = []
+        real = channel_stack.ChannelPlotWidget.paintEvent
+
+        def paintEvent(widget, ev):
+            self.seen.append((widget.parent().index, ev.region().boundingRect()))
+            real(widget, ev)
+
+        monkeypatch.setattr(channel_stack.ChannelPlotWidget, "paintEvent", paintEvent)
+
+
+@pytest.fixture
+def counted(monkeypatch):
+    return _Paints(None, monkeypatch)               # (before the window is made: Qt looks a method up once per object)
+
+
+def _wheel(view, dx):
+    from PySide6.QtCore import QCoreApplication, QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    at = QPointF(view.width() / 2, view.height() / 2)
+    QCoreApplication.postEvent(view.viewport(), QWheelEvent(at, QPointF(view.viewport().mapToGlobal(at.toPoint())), QPoint(), QPoint(dx, 0),
+                                                            Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False))
+
+
+def test_a_burst_of_queued_moves_is_drawn_and_never_leaves_the_plots_held(counted, qapp, window, synthetic):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 12.0)
+    assert window.readout in st.one_paint.widgets
+    counted.seen.clear()
+    x0 = st.view_range()[0]
+    for _ in range(25):                             # as they queue up behind a slow frame
+        _wheel(st._master().widget, -12)
+    pump(qapp, 0.05)
+    assert st.view_range()[0] > x0
+    assert {k for k, _ in counted.seen} == set(st.visible_channels)
+    assert st.updatesEnabled() and window.readout.updatesEnabled() and not st.one_paint._held
+    # a hand faster than the drawing: every move finds the next one waiting already, and the plots are drawn all the same
+    counted.seen.clear()
+    left = [40]
+
+    def next_one(*_range):
+        left[0] -= 1
+        if left[0] > 0:
+            _wheel(st._master().widget, -12)
+
+    st.rangeChanged.connect(next_one)
+    _wheel(st._master().widget, -12)
+    pump(qapp, 0.3)
+    st.rangeChanged.disconnect(next_one)
+    painted = [k for k, _ in counted.seen]
+    assert left[0] == 0 and all(painted.count(c) >= 10 for c in st.visible_channels)
+    # every plot shows the last of them
+    counted.seen.clear()
+    _wheel(st._master().widget, -12)
+    pump(qapp, 0.1)
+    assert sorted({k for k, _ in counted.seen}) == sorted(st.visible_channels)
+
+
+def test_updates_are_released_when_the_window_is_hidden_or_the_file_goes_mid_move(qapp, window, synthetic):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    st.set_range(10.0, 12.0)
+    assert not st.updatesEnabled()                  # held while the move is handled
+    window.hide()
+    pump(qapp, 0.05)
+    assert st.updatesEnabled()
+    window.show()
+    st.set_range(11.0, 13.0)
+    window.open_file_sync(synthetic["path"])
+    pump(qapp, 0.05)
+    assert st.updatesEnabled() and window.readout.updatesEnabled()
+    st.set_range(11.0, 13.0)
+    st.one_paint.release()                          # at once, and the events still to come do no harm
+    assert st.updatesEnabled()
+    pump(qapp, 0.05)
+    assert st.updatesEnabled()
+
+
+def test_the_cursor_repaints_strips_not_plots(counted, qapp, window, synthetic):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 20.0)
+    st.set_cursor(12.0)
+    pump(qapp, 0.1)
+    c = st.visible_channels[0]
+    vb, view = st.plots[c].vb, st.plots[c].widget
+    for p in st.plots:                              # the value in the label is a repaint of its own, over the left end of the plot
+        p.label.hide()
+        p.buttons.hide()
+    pump(qapp, 0.1)
+    counted.seen.clear()
+    st.set_cursor(16.0)
+    pump(qapp, 0.1)
+    at = [vb.mapViewToScene(channel_stack.QPointF(t, 0.0)).x() for t in (12.0, 16.0)]
+    mine = [r for k, r in counted.seen if k == c]
+    assert mine and max(r.width() for r in mine) < (at[1] - at[0]) + 20     # never the whole width of the plot
+    assert min(r.left() for r in mine) <= at[0] <= max(r.right() for r in mine) and max(r.right() for r in mine) >= at[1]
+    counted.seen.clear()
+    st.set_cursor(16.0)                             # the same place: nothing to draw
+    pump(qapp, 0.1)
+    assert not counted.seen
+    st.set_selection(14.0, 15.0)
+    st.set_selection(14.0, 15.5)
+    assert st.plots[c].cursor.isVisible()
+    st.set_cursor(None)
+    assert not st.plots[c].cursor.isVisible()
+    st.set_selection(14.0, 15.0)                    # an interval without a cursor shows
+    assert st.plots[c].cursor.isVisible()
+
+
+def test_where_two_intervals_differ():
+    d = channel_stack._changed
+    assert d(None, None) == [] and d((1, 2), (1, 2)) == [] and d(None, (1, 2)) == [(1, 2)] and d((1, 2), None) == [(1, 2)]
+    assert d((1, 2), (1, 3)) == [(2, 3)] and d((1, 2), (0, 3)) == [(0, 1), (2, 3)] and d((1, 2), (5, 6)) == [(1, 2), (5, 6)]
+
+
+def test_the_label_of_an_axis_is_set_when_it_changes_only(qapp, window, synthetic, monkeypatch):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    _settled(qapp, st, 10.0, 20.0)
+    axis = st.plots[st.visible_channels[-1]].item.getAxis("bottom")
+    assert "Time (s)" in axis.label.toPlainText()
+    done = []
+    real = type(axis)._updateLabel
+    monkeypatch.setattr(type(axis), "_updateLabel", lambda self: done.append(1) or real(self))
+    st._master().vb.pan_fraction(0.2)
+    assert not done and axis.range == pytest.approx(list(st.view_range()))  # the range is new, the label is not
+    axis.setLabel("Seconds")
+    assert done and "Seconds" in axis.label.toPlainText()

@@ -39,6 +39,33 @@ class TimedAxisMixin:
         with perf.quiet_span("axis.draw_specs"):
             return super().generateDrawSpecs(p)
 
+    def updateAutoSIPrefix(self):
+        """pyqtgraph sets the label of an axis again, as rich text, with every change of its range (twice per plot and
+        move).  That is only worth doing when the scale or the prefix it finds is another one."""
+        before = (self.autoSIPrefixScale, self.labelUnitPrefix)
+        now = self._si_prefix()
+        if now == before and now == getattr(self, "_prefix_shown", None):
+            self.picture = None
+            self.update()
+            return
+        super().updateAutoSIPrefix()
+        self._prefix_shown = (self.autoSIPrefixScale, self.labelUnitPrefix)
+
+    def _si_prefix(self) -> tuple[float, str]:
+        """The scale and prefix ``AxisItem.updateAutoSIPrefix`` would set (None, ... when that cannot be said)."""
+        if not self.label.isVisible():
+            return 1.0, ""
+        if self.logMode:
+            return 0.0, ""                      # (not used here; anything but the present value)
+        top = max(abs(self.range[0]), abs(self.range[1])) * self.scale
+        if any(lo <= top <= hi for lo, hi in self.getSIPrefixEnableRanges()):
+            return pg.functions.siScale(top, power=self.unitPower)
+        return 1.0, ""
+
+    def setLabel(self, *args, **kwargs):
+        self._prefix_shown = None               # another text or unit: shown by the next update
+        super().setLabel(*args, **kwargs)
+
     def drawPicture(self, p, axisSpec, tickSpecs, textSpecs):
         """The grid lines with a clip of their own.  Without one Qt draws a thin translucent line through its general
         path, pixel by pixel; with a clip that lies inside the widget it takes the direct one, which is about ten times

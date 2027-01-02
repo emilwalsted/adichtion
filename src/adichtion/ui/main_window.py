@@ -113,6 +113,7 @@ class MainWindow(QMainWindow):
         self.stack.cursorChanged.connect(self._on_cursor)
         self.stack.selectionChanged.connect(self._on_selection)
         self.stack.rangeChanged.connect(self._on_range)
+        self.stack.one_paint.widgets.append(self.readout)        # it shows the range: painted with the plots, not before them
         # statistics and exports run on their own thread so they never delay a render, and the
         # inference of calculated-channel definitions (seconds per channel) on a third, so the
         # data panel never waits behind it

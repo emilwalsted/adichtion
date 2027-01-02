@@ -45,7 +45,7 @@ def _ink(p) -> np.ndarray:
     im = p.widget.viewport().grab().toImage().convertToFormat(QImage.Format_RGB32)
     a = np.frombuffer(im.constBits(), np.uint8).reshape(im.height(), im.width(), 4)[:, :, :3].astype(int)
     r = p.vb.sceneBoundingRect()
-    a = a[int(np.ceil(r.top())) + 1:int(r.bottom()) - 1, int(np.ceil(r.left())) + 1:int(r.right()) - 1]
+    a = a[int(np.ceil(r.top())) + 1:int(r.bottom()) - 7, int(np.ceil(r.left())) + 7:int(r.right()) - 1]      # clear of the ticks
     c = p.curve.opts["pen"].color()
     return np.abs(a - np.array([c.blue(), c.green(), c.red()])).sum(axis=2) == 0
 
@@ -59,12 +59,11 @@ def test_every_column_is_one_unbroken_stroke_of_the_height_it_should_have(qapp, 
     assert (runs == 1).all()
     ok = np.isfinite(p._curve_y)
     lo, hi = p._curve_y[ok][0::2], p._curve_y[ok][1::2]
-    px = p.vb.height() / np.ptp(p.vb.viewRange()[1])
-    want = (hi - lo) * px
+    want = (hi - lo) * p.vb.height() / np.ptp(p.vb.viewRange()[1])              # ...in pixels: touches up to two rows more
     got = ink.sum(axis=0)
     first = int(round((st.view_range()[0] - p._detail_cover[0]) / st.column_s()))
-    off = [np.abs(got - want[first + d:first + d + len(got)]).max() for d in (0, 1, 2)]     # (the frame cuts a pixel or two)
-    assert min(off) <= 1.0                                      # the ends are in the rows the values lie in
+    over = [got - want[first + d:first + d + len(got)] for d in range(6, 10)]  # (the crop, and a pixel of frame)
+    assert any((d > -1e-6).all() and (d < 2.0 + 1e-6).all() for d in over), [(d.min(), d.max()) for d in over]
 
 
 def test_a_pan_moves_the_picture_by_whole_pixels_and_changes_nothing_else(qapp, window, two_blocks):

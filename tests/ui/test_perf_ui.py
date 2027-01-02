@@ -85,6 +85,8 @@ def test_a_pan_is_broken_into_its_steps_and_counted(qapp, synthetic):
     perf.configure(True, stream=io.StringIO())
     w = _opened(qapp, synthetic)
     try:
+        w.stack.set_cursor(12.0)                                      # (without one the cursor item is hidden and not painted)
+        pump(qapp, 0.1)
         perf.configure(True, stream=io.StringIO())                    # only the pan below
         master = w.stack._master()
         for _ in range(5):
