@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +23,7 @@ RUNS = {"here": ([], []), "windows": ([], ["--squares"]), "elsewhere": (SLOW, ["
 
 
 def main(options: list[str]) -> int:
-    failed, settings = False, os.environ.get("ADICHTION_TEST_SETTINGS", "adichtion-tests")
+    failed, settings = False, f"adichtion-tests-{zlib.crc32(str(ROOT).encode()):08x}"       # of this checkout alone
     with tempfile.TemporaryDirectory(prefix="adichtion-tests-") as folder:
         jobs = []
         try:

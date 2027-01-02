@@ -51,7 +51,8 @@ def qapp(request):
         font.setLetterSpacing(QFont.AbsoluteSpacing, -2.0)      # (they are 8 wide on average)
         app.setFont(font)
     if request.config.getoption("--squares"):
-        # without a screen Qt finds no font there and draws every letter as a square; squares.ttf has nothing else
+        # without a screen Qt finds no font there and draws every letter as a square; squares.ttf has nothing else (one glyph
+        # of 1000 units for U+0020 to U+2FFF, and a line gap of 143: the heights and widths of Qt's own squares)
         squares = QFontDatabase.addApplicationFont(os.path.join(os.path.dirname(__file__), "squares.ttf"))
         font = app.font()
         font.setFamily(QFontDatabase.applicationFontFamilies(squares)[0])
