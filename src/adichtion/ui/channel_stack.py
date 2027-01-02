@@ -1280,6 +1280,11 @@ class ChannelStack(QWidget):
             grid = self._pixel_grid = PixelGrid(column, self.view_range()[0])
         return grid
 
+    def event(self, ev) -> bool:
+        if ev.type() == QEvent.DevicePixelRatioChange:      # dragged to another screen: other pixels, and other columns
+            self._schedule_render()
+        return super().event(ev)
+
     def _on_resized(self, *args) -> None:
         """Another width gives the pixels another width in time, and the curves are made for the pixels."""
         m = self._master()

@@ -1,6 +1,7 @@
 """The strokes on screen: one clean column of device pixels each, the same ones after a pan, and no line between records."""
 import numpy as np
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QImage
 
 from adichtion.blocks import BLOCK_TICKS
@@ -125,3 +126,15 @@ def test_a_view_of_the_whole_recording_becomes_strokes_once_every_block_has_been
     assert shown == ["envelope"] and p.detail_covers(*st.view_range(), st.column_s())       # once, and nothing else meanwhile
     pump(qapp, 0.3)
     assert shown == ["envelope"]
+
+
+def test_the_curves_follow_the_pixels_of_the_screen(qapp, window, two_blocks):
+    """A window that is dragged to a screen with finer pixels keeps its size, and its curves are made for the new ones."""
+    st, p = _open(qapp, window, two_blocks, 10.0, 30.0)
+    w, n = st.column_s(), len(p._curve_x)
+    for plot in st.plots:
+        plot.widget.devicePixelRatioF = lambda: 2.0
+    assert st.column_s() == pytest.approx(w / 2) and not p.detail_covers(10.0, 30.0, st.column_s())
+    QCoreApplication.sendEvent(st, QEvent(QEvent.DevicePixelRatioChange))
+    assert wait_until(qapp, lambda: p.detail_covers(10.0, 30.0, st.column_s()) and not st._timer.isActive(), timeout=20)
+    assert p._column_s == pytest.approx(w / 2) and len(p._curve_x) == pytest.approx(2 * n, rel=0.01)
