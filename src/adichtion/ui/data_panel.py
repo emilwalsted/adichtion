@@ -6,10 +6,12 @@ import math
 from typing import Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtGui import QFontMetrics
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 from ..file import AdichtFile
 from . import lod
+from .quiet_label import QuietLabel
 from .timeline import Timeline
 
 
@@ -19,7 +21,13 @@ def _num(v: Optional[float]) -> str:
     return f"{v:.5g}"
 
 
+WIDEST_NUMBER = "-8.8888e-08"
+
+
 class DataPanel(QWidget):
+    """A table with a row per channel.  The cursor and an interval being dragged change only the numbers in it: headers,
+    names, units and the width of the columns are made when what the table shows becomes something else."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.file: Optional[AdichtFile] = None
@@ -28,7 +36,7 @@ class DataPanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
-        self.where = QLabel("Click a channel to place the cursor; drag, or Shift+click, to select an interval.")
+        self.where = QuietLabel("Click a channel to place the cursor; drag, or Shift+click, to select an interval.")
         self.where.setWordWrap(True)
         self.where.setProperty("status", "muted")
         lay.addWidget(self.where)
@@ -40,6 +48,7 @@ class DataPanel(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         lay.addWidget(self.table, 1)
         self._mode = "none"
+        self._laid_out = ""                     # the mode the rows were made for
         self._set_headers(["Channel", "Value"])
 
     def _set_headers(self, headers: list[str]) -> None:
@@ -54,7 +63,7 @@ class DataPanel(QWidget):
     def set_file(self, f: Optional[AdichtFile], timeline: Optional[Timeline]) -> None:
         self.file, self.timeline = f, timeline
         self.table.setRowCount(0)
-        self._mode = "none"
+        self._mode = self._laid_out = "none"
         self._units = []
         # one row per channel with stored samples (a Mac document's calculated channels have none)
         self._rows = [c for c in range(f.n_channels) if f.has_data(c)] if f is not None else []
@@ -74,17 +83,14 @@ class DataPanel(QWidget):
             return
         if t is None:
             self.table.setRowCount(0)
-            self._mode = "none"
+            self._mode = self._laid_out = "none"
             self.where.setText("Click a channel to place the cursor; drag, or Shift+click, to select an interval.")
             return
-        pos = self.timeline.locate(t)
         self.where.setText(f"Cursor: {self.timeline.describe(t)}   (file time {t:.3f} s)")
         self._mode = "point"
-        self._set_headers(["Channel", "Value", "Units"])
-        self.table.setRowCount(len(self._rows))
+        self._lay_out(["Channel", "Value", "Units"])
         for row, c in enumerate(self._rows):
-            v = lod.value_at(self.file, self.timeline, c, t)
-            self._set(row, [self._channel_name(c), _num(v), self._units[c]])
+            self._show(row, [_num(lod.value_at(self.file, self.timeline, c, t))])
 
     def show_interval(self, t0: float, t1: float) -> None:
         """Header for an interval; the statistics arrive per channel via :meth:`set_stats`."""
@@ -95,18 +101,37 @@ class DataPanel(QWidget):
         a, b = self.timeline.locate(t0), self.timeline.locate(math.nextafter(t1, -math.inf) if t1 > t0 else t1)
         blocks = f"Block {a.block.number}" if a.block is b.block else f"Blocks {a.block.number}–{b.block.number}"
         self.where.setText(f"Selection: {t0:.3f} s → {t1:.3f} s  ({t1 - t0:.3f} s, {blocks})")
-        self._set_headers(["Channel", "Min", "Max", "Mean", "Units"])
-        self.table.setRowCount(len(self._rows))
-        for row, c in enumerate(self._rows):
-            self._set(row, [self._channel_name(c), "…", "…", "…", self._units[c]])
+        self._lay_out(["Channel", "Min", "Max", "Mean", "Units"])
+        for row in range(len(self._rows)):
+            self._show(row, ["…", "…", "…"])
 
     def set_stats(self, channel: int, stats: dict) -> None:
         row = self._row_of.get(channel)
         if self._mode != "interval" or row is None or row >= self.table.rowCount():
             return
         mean = _num(stats.get("mean")) if stats.get("decoded", True) else "(too long)"
-        self._set(row, [self._channel_name(channel), _num(stats.get("min")), _num(stats.get("max")), mean,
-                        self._units[channel]])
+        self._show(row, [_num(stats.get("min")), _num(stats.get("max")), mean])
+
+    def _lay_out(self, headers: list[str]) -> None:
+        """The rows of the present mode with everything but their numbers, unless they are there already."""
+        if self._laid_out == self._mode and self.table.rowCount() == len(self._rows):
+            return
+        self._laid_out = self._mode
+        self._set_headers(headers)
+        self.table.setRowCount(len(self._rows))
+        for row, c in enumerate(self._rows):
+            self._set(row, [self._channel_name(c)] + [""] * (len(headers) - 2) + [self._units[c]])
+        hh, number = self.table.horizontalHeader(), QFontMetrics(self.table.font()).horizontalAdvance(WIDEST_NUMBER) + 22
+        names = max(self.table.sizeHintForColumn(0) + 8, hh.sectionSizeHint(0))
+        for i in range(len(headers) - 1):       # no more following the contents, which would measure every cell with every number
+            hh.setSectionResizeMode(i, QHeaderView.Interactive)
+            self.table.setColumnWidth(i, number if i else names)
+
+    def _show(self, row: int, numbers: list[str]) -> None:
+        for col, s in enumerate(numbers, start=1):
+            it = self.table.item(row, col)
+            if it.text() != s:
+                it.setText(s)
 
     def _set(self, row: int, values: list[str]) -> None:
         for col, val in enumerate(values):

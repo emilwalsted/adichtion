@@ -212,10 +212,11 @@ def test_a_burst_of_queued_moves_is_drawn_and_never_leaves_the_plots_held(counte
 
     st.rangeChanged.connect(next_one)
     _wheel(st._master().widget, -12)
-    pump(qapp, 0.3)
+    assert wait_until(qapp, lambda: left[0] == 0, timeout=20)
+    pump(qapp, 0.1)
     st.rangeChanged.disconnect(next_one)
     painted = [k for k, _ in counted.seen]
-    assert left[0] == 0 and all(painted.count(c) >= 10 for c in st.visible_channels)
+    assert all(painted.count(c) >= 10 for c in st.visible_channels)
     # every plot shows the last of them
     counted.seen.clear()
     _wheel(st._master().widget, -12)

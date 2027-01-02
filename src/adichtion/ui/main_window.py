@@ -22,6 +22,7 @@ from .data_panel import DataPanel
 from .export_dialog import ExportDialog, ExportRequest
 from .info_panel import InfoPanel
 from .panel import titled_panel
+from .quiet_label import QuietLabel
 from .startup_dialog import StartupDialog
 from .timeline import Timeline
 from .video_panel import VideoPanel
@@ -280,7 +281,7 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
         tb.addWidget(spacer)
-        self.readout = QLabel("")
+        self.readout = QuietLabel(right=True)
         self.readout.setProperty("status", "muted")
         self.readout.setContentsMargins(8, 0, 8, 0)
         tb.addWidget(self.readout)
