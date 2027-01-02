@@ -43,7 +43,7 @@ from .chartdata import ChartDataError, parse_chart_data
 from .container import AdichtContainer, AdichtFormatError
 from .decimate import minmax_envelope, upsample_like_labchart
 from .macdoc import MacDocument, decode_mac_block, is_mac_document, read_mac_document
-from .memory import Plan, SampleStore, memory_status
+from .memory import Plan, SampleStore, memory_status, pages
 from .model import ChannelInfo, ChannelRecordInfo, ChartData, Comment, RecordInfo, UnitsConversion, VideoClip
 from .qtmovie import MovieError, read_movie_timing
 from .video import movies_folder, read_videos, video_candidate_path
@@ -203,12 +203,12 @@ class ChannelSummaries:
         self.cell_count = np.zeros(nb, dtype=np.int32)
         self.n = np.zeros(nb, dtype=np.int64)
         # float64 holds int32 counts and float32 values exactly, whatever mix of block types a channel has
-        self.mins = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
-        self.maxs = np.zeros((nb, SUMMARY_BUCKETS), dtype=np.float64)
+        self.mins = pages((nb, SUMMARY_BUCKETS), np.float64)
+        self.maxs = pages((nb, SUMMARY_BUCKETS), np.float64)
         # float32 does too for every 16-bit count; a channel with larger counts gets float64 when the first one comes
         self.cells: Optional[tuple[np.ndarray, np.ndarray]] = None
         if fine:
-            self.cells = np.zeros((nb, SUMMARY_CELLS), dtype=np.float32), np.zeros((nb, SUMMARY_CELLS), dtype=np.float32)
+            self.cells = pages((nb, SUMMARY_CELLS), np.float32), pages((nb, SUMMARY_CELLS), np.float32)
         self._lock = threading.Lock()
 
     def put(self, b: int, data: np.ndarray) -> None:
@@ -243,7 +243,9 @@ class ChannelSummaries:
         lows, highs = self.cells
         k = len(lo)
         if k and lo.dtype.kind != "f" and lows.dtype != np.float64 and max(-int(lo.min()), int(hi.max())) > _FLOAT32_WHOLE:
-            lows, highs = self.cells = lows.astype(np.float64), highs.astype(np.float64)
+            wider = pages(lows.shape, np.float64), pages(highs.shape, np.float64)
+            wider[0][:], wider[1][:] = lows, highs
+            lows, highs = self.cells = wider
         lows[b, :k], highs[b, :k] = lo, hi
         lows[b, k:] = highs[b, k:] = np.nan
         self.cell_count[b] = k

@@ -105,6 +105,11 @@ the same picture as the move; what has to be decoded first cannot, however good 
   loading. When it has become short, the samples are given back, and the next time the finer summaries. They are not taken
   again until the file is opened again or *View, Load the recording in the background* is switched on anew. If an
   allocation fails all the same, the plan becomes *overviews* and nothing is lost.
+- **What is given back is free for other programs at once.** The samples and the summaries lie in pages of their own
+  (`memory.pages`). macOS keeps numpy's own arrays of these sizes for the program after they are freed: 0.7 GB stayed when
+  a 2.2 GB recording had given its overviews back and was closed. Now the whole process is down to 33 MB.
+- **A very large recording** (2.2 GB, 152,000 blocks) takes 5.4 GB and about 20 s to load on a computer with 19 GB free. It
+  scrolls at 60 pictures a second from the moment it opens, with room for the overviews alone as well.
 - **Free memory is what can be had without pushing another program's data out:** `MemAvailable` on Linux, the smaller of free
   physical memory and what may still be committed on Windows, and on macOS free, purgeable and file-backed pages
   (`host_statistics64`). macOS used to be given half of its installed memory, which also decided the size of the

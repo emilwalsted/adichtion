@@ -288,9 +288,7 @@ def test_the_memory_is_given_back_with_the_file_and_when_the_indexing_is_switche
     st, _ = _open(qapp, window, doc)
     first = weakref.ref(st.file._held)
     window.act_warmup.setChecked(False)
-    assert wait_until(qapp, lambda: st.file.plan is Plan.OVERVIEWS, timeout=10)
-    gc.collect()
-    assert first() is None
+    assert wait_until(qapp, lambda: st.file.plan is Plan.OVERVIEWS and first() is None, timeout=10)
     window.act_warmup.setChecked(True)              # on again: loaded again
     assert wait_until(qapp, lambda: st.file.held_blocks(0) == sum(BLOCKS) and st.warmer.progress()[0] == sum(BLOCKS) * 3, timeout=30)
     old = [weakref.ref(st.file._held), weakref.ref(st.file.summaries(0))]

@@ -41,9 +41,10 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
    LabChart's up-sampling, `AdichtFile.block_table` (one flat table of the block index per channel, for the
    viewer's vectorised curves), video clips (and the timing of LabChart for Mac
    movies).
-   `memory.py` — how much of a recording is kept in memory: the plan (`Plan`, `choose`, `memory_status`) and the store
-   for the samples (`SampleStore`). `AdichtFile.keep(plan)` carries it out. The viewer asks for it; the library and
-   the command line stay with `Plan.ON_DEMAND` (docs/beslutninger.md 2027-01-02 (2)).
+   `memory.py` — how much of a recording is kept in memory: the plan (`Plan`, `choose`, `memory_status`), the store
+   for the samples (`SampleStore`) and `pages`, arrays whose memory the computer has back when they are let go of (use it
+   for anything that grows with the recording). `AdichtFile.keep(plan)` carries the plan out. The viewer asks for it;
+   the library and the command line stay with `Plan.ON_DEMAND` (docs/beslutninger.md 2027-01-02 (2)).
 5. `export.py` (with `matfile.py`, a numpy-only MATLAB level-5 writer), `cli.py` — export to
    LabChart text, CSV, TSV, Excel and MATLAB, and the command line. `videoclip.py` cuts the video of an exported
    interval into a clip with an ffmpeg program (stream copy or H.264; docs/beslutninger.md 2026-10-05 (4)); it is Qt-free

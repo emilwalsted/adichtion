@@ -1,10 +1,13 @@
 """The recording in memory: the plan made from its size and the memory that is free (``adichtion.memory``), the samples that
 are kept (``AdichtFile.keep``) read exactly as the decoder gives them, and the background loading that follows the plan and
 gives memory back when it runs short (``adichtion.ui.warmup``).  Qt-free."""
+import ctypes
+import gc
 import os
 import sys
 import threading
 import time
+import weakref
 
 import numpy as np
 import pytest
@@ -13,7 +16,7 @@ import test_channel_slots
 import test_slow_channels
 from adichtion import AdichtFile, memory
 from adichtion.blocks import BLOCK_TICKS
-from adichtion.memory import Plan, SampleStore, choose, memory_status, short_of_memory
+from adichtion.memory import Plan, SampleStore, choose, memory_status, pages, short_of_memory
 from adichtion.synth import (SynthChannel, SynthMacChannel, SynthMacRecord, SynthRecord, write_mac_document,
                              write_synthetic)
 from adichtion.ui import warmup
@@ -70,6 +73,83 @@ def test_when_memory_is_short():
     for free in (300 * MB, 3 * GB, 20 * GB):            # what a plan takes never makes it short at once
         room = min(free / 2, free - max(512 * MB, 32 * GB // 16))
         assert room <= 0 or not short_of_memory(int(free - room), 32 * GB)
+
+
+# -- memory that goes back -------------------------------------------------------------------------------------------
+
+def own_memory():
+    """Bytes of memory this process has to itself, as the system counts them."""
+    if sys.platform == "linux":
+        with open("/proc/self/status", encoding="ascii") as fh:
+            return next(int(line.split()[1]) * 1024 for line in fh if line.startswith("RssAnon:"))
+    if sys.platform == "darwin":
+        info = (ctypes.c_uint64 * 12)()                         # rusage_info_v0 in <sys/resource.h>: a uuid, then counters
+        assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) == 0
+        return info[2 + 7]                                      # ri_phys_footprint
+
+    class Counters(ctypes.Structure):                           # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong)] + [(f"n{i}", ctypes.c_size_t) for i in range(8)] + \
+            [("private", ctypes.c_size_t)]
+    c, kernel = Counters(), ctypes.windll.kernel32
+    c.cb = ctypes.sizeof(c)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    assert kernel.K32GetProcessMemoryInfo(ctypes.c_void_p(kernel.GetCurrentProcess()), ctypes.byref(c), c.cb)
+    return c.private
+
+
+needs_own_memory = pytest.mark.skipif(sys.platform not in ("darwin", "linux", "win32"), reason="no figure for this platform")
+
+
+def test_pages_are_zeros_of_their_own():
+    a, b = pages((3, 5), np.float32), pages(100_000, np.int16)
+    assert a.shape == (3, 5) and a.dtype == np.float32 and b.dtype == np.int16 and not a.any() and not b.any()
+    a[1, 2], b[7] = 2.5, -3
+    assert a.sum() == 2.5 and b.sum() == -3
+    assert pages(0, np.int16).shape == (0,) and pages((0, 512), np.float32).shape == (0, 512)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="numpy's own arrays there")
+def test_no_room_for_pages_is_a_memory_error(monkeypatch):
+    def refuses(*_args, **_kwargs):
+        raise OSError(12, "Cannot allocate memory")
+
+    monkeypatch.setattr(memory.mmap, "mmap", refuses)
+    with pytest.raises(MemoryError, match="no room for 200,000 bytes"):
+        pages(100_000, np.int16)
+
+
+def test_small_arrays_share_a_piece_and_large_ones_have_their_own(monkeypatch):
+    sizes = []
+    real = memory.pages
+    monkeypatch.setattr(memory, "pages", lambda shape, dtype: sizes.append(shape) or real(shape, dtype))
+    room = memory._Room()
+    rng = np.random.default_rng(3)
+    made = []
+    for k in range(400):
+        n, dtype = int(rng.integers(0, 60_000)), (np.int16, np.float32, np.int32)[k % 3]
+        a = room.array(n, dtype)
+        assert len(a) == n and a.dtype == dtype and not a.any() and a.ctypes.data % 64 == 0
+        a[:] = k % 100 + 1
+        made.append(a)
+    assert all((a == k % 100 + 1).all() for k, a in enumerate(made))                 # none of them reaches into another
+    assert len(sizes) <= sum(a.nbytes for a in made) // (6 * MB) + 1 and set(sizes) == {room.PIECE_BYTES}
+    assert len(room.array(3 * MB, np.int16)) == 3 * MB and sizes[-1] == 3 * MB       # too large to share
+
+
+@needs_own_memory
+@pytest.mark.parametrize("n,size", [(8, 20 * MB), (600, 240_000)])
+def test_what_is_let_go_of_is_free_at_once(n, size):
+    """macOS keeps numpy's own arrays of these sizes for the program after they are freed."""
+    room = memory._Room()
+    before = own_memory()
+    held = [room.array(size // 2, np.int16) for _ in range(n)]
+    for a in held:
+        a.fill(1)
+    full = own_memory()
+    assert full - before > 0.9 * n * size
+    del a, held, room
+    gc.collect()
+    assert own_memory() - before < 0.1 * (full - before)
 
 
 # -- the store --------------------------------------------------------------------------------------------------------
@@ -414,8 +494,8 @@ def test_memory_that_runs_short_is_given_back_a_step_at_a_time(path, monkeypatch
             asked = job.memory.asked
             job.wait(lambda: job.memory.asked > asked + 2, 5)           # it goes on looking when everything has been loaded
             job.memory.free = 400 * MB
-            job.wait(lambda: f.plan is Plan.ON_DEMAND)                  # (by way of the overviews)
-            assert f.held_blocks(1) == 0 and f.summary_store(0, 1).cells is None
+            job.wait(lambda: f.plan is Plan.ON_DEMAND and f.held_blocks(1) == 0
+                     and f.summary_store(0, 1).cells is None)           # (by way of the overviews)
             assert _done(job.warmer) and job.warmer.decoded == CHANNELS * N_BLOCKS          # nothing is decoded again for it
             job.memory.free = ROOM[Plan.EVERYTHING]                     # plenty again: it does not go up and down with it
             asked = job.memory.asked

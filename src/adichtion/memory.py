@@ -3,11 +3,13 @@
 A viewer scrolls without a break, at full resolution, over samples that are in memory.  Most recordings fit: half an
 hour of nine channels at 4 kHz takes 130 MB.  A night of many channels on a small computer does not.  So what is kept is a
 plan (:class:`Plan`), made from the size of the recording and the memory that is free when it is opened (:func:`choose`),
-and given up again, a step at a time, when memory runs short while it is open (:func:`short_of_memory`).
+and given up again, a step at a time, when memory runs short while it is open (:func:`short_of_memory`).  What is kept lies
+in memory that goes back to the computer the moment it is let go of (:func:`pages`).
 """
 from __future__ import annotations
 
 import enum
+import mmap
 import os
 import sys
 import threading
@@ -16,7 +18,7 @@ from typing import Optional
 
 import numpy as np
 
-__all__ = ["Plan", "SampleStore", "choose", "memory_status", "short_of_memory"]
+__all__ = ["Plan", "SampleStore", "choose", "memory_status", "pages", "short_of_memory"]
 
 SHARE = 0.5                     # a recording takes at most this much of the memory that is free when it is opened ...
 RESERVE_SHARE = 1 / 16          # ... and always leaves this much of the installed memory free, for everything else
@@ -122,6 +124,47 @@ def _mac_status() -> tuple[Optional[int], Optional[int]]:
     return (st.free - st.speculative + st.file_backed + st.purgeable) * page, installed
 
 
+# -- memory that is given back when it is let go of ----------------------------------------------------------------
+
+def pages(shape: int | tuple[int, ...], dtype) -> np.ndarray:
+    """An array of zeros in memory of its own, which the computer has back the moment nobody uses the array.
+
+    What the C library's allocator gives out does not do that everywhere.  macOS keeps freed arrays of many megabytes for
+    the program, so a recording that gave its samples up would leave the computer as short of memory as before, and
+    Linux may.  Windows hands blocks of that size straight back."""
+    dtype = np.dtype(dtype)
+    size = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+    if size == 0 or os.name != "posix":
+        return np.zeros(shape, dtype)
+    try:
+        room = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+    except OSError as exc:
+        raise MemoryError(f"no room for {size:,} bytes") from exc       # as numpy would say it
+    return np.frombuffer(room, dtype).reshape(shape)
+
+
+class _Room:
+    """Arrays in :func:`pages`, the small ones together in pieces of ``PIECE_BYTES``: a recording can have thousands of short
+    records, and a system allows a program only so many pieces of memory (65,530 on Linux).  A piece goes back when the last array
+    in it does."""
+
+    PIECE_BYTES = 8 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._piece = np.zeros(0, np.uint8)
+        self._used = 0
+
+    def array(self, n: int, dtype) -> np.ndarray:
+        size = n * np.dtype(dtype).itemsize
+        if size > self.PIECE_BYTES // 8:
+            return pages(n, dtype)
+        if self._used + size > len(self._piece):
+            self._piece, self._used = pages(self.PIECE_BYTES, np.uint8), 0
+        out = self._piece[self._used:self._used + size].view(dtype)
+        self._used += -(-size // 64) * 64               # (the next one begins on a cache line)
+        return out
+
+
 # -- the samples ---------------------------------------------------------------------------------------------------
 
 class SampleStore:
@@ -137,6 +180,7 @@ class SampleStore:
         self._parts: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}      # (samples, which blocks are held)
         self._seen: dict[tuple[int, int], np.ndarray] = {}                          # the blocks that were put in or turned away
         self._held: dict[int, int] = {}
+        self._room = _Room()
         self._lock = threading.Lock()
         self.seen_blocks = 0
         self.nbytes = 0                     # of the blocks that are held
@@ -156,16 +200,17 @@ class SampleStore:
             a, b = int(bounds[block]), int(bounds[block + 1])
             part = self._parts.get(key)
             if part is None and len(data) == b - a > 0:
-                part = np.empty(int(bounds[-1]), np.float32 if data.dtype.kind == "f" else np.int16), np.zeros(len(bounds) - 1, dtype=bool)
-                self._parts[key] = part
+                samples = self._room.array(int(bounds[-1]), np.float32 if data.dtype.kind == "f" else np.int16)
+                part = self._parts[key] = samples, np.zeros(len(bounds) - 1, dtype=bool)
             if part is None or len(data) != b - a or part[0].dtype.kind != data.dtype.kind:
                 return False
             samples, have = part
             if have[block]:
                 return True
             if samples.dtype == np.int16 and b > a and (int(data.min()) < -32768 or int(data.max()) > 32767):
-                samples, have = samples.astype(np.int32), have.copy()       # (a reader may be using the old pair)
-                self._parts[key] = samples, have
+                old, samples, have = samples, self._room.array(len(samples), np.int32), have.copy()
+                samples[:] = old
+                self._parts[key] = samples, have                            # (a reader may still be using the old pair)
             samples[a:b] = data
             have[block] = True              # last: a reader that sees it also sees the samples
             self._held[channel] = self._held.get(channel, 0) + 1
