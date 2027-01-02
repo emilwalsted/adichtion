@@ -81,7 +81,7 @@ def test_the_status_bar_shows_the_percentage_while_it_runs(qapp, window, big):
     window.open_file_sync(big)
     w = window.stack.warmer
     quick(w, duty=0.5)
-    assert wait_until(qapp, lambda: window.warm_label.text().startswith("Indexing "),
+    assert wait_until(qapp, lambda: window.warm_label.text().startswith("Loading "),
                       timeout=20)
     txt = window.warm_label.text()
     assert txt.endswith(" %") and 0 <= int(txt.split()[1]) < 100
@@ -235,7 +235,7 @@ def test_a_late_progress_report_of_the_file_before_is_ignored(qapp, window, doc,
     window.stack._on_warm_progress(old_job, "warm", (37, 100))
     assert window.warm_label.text() == ""
     window.stack._on_warm_progress(window.stack._warm_job, "warm", (37, 100))
-    assert window.warm_label.text() == "Indexing 37 %"
+    assert window.warm_label.text() == "Loading 37 %"
 
 
 def test_a_render_result_of_the_file_before_is_dropped(qapp, window, doc, synthetic):

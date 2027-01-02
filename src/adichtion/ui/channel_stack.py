@@ -291,13 +291,14 @@ class OnePaint(QObject):
             return super().event(ev)
         if self._held:
             window = self._held[0].window()
-            try:
-                self._before()
-            finally:                            # (whatever happens, the plots never stay held)
-                for view in self.parent().findChildren(QGraphicsView):
-                    QCoreApplication.sendPostedEvents(view.scene(), QEvent.MetaCall.value)
-                self.release()
-                QCoreApplication.sendPostedEvents(window, QEvent.UpdateRequest.value)
+            with perf.quiet_span("stack.one_paint", slow_ms=30.0):
+                try:
+                    self._before()
+                finally:                        # (whatever happens, the plots never stay held)
+                    for view in self.parent().findChildren(QGraphicsView):
+                        QCoreApplication.sendPostedEvents(view.scene(), QEvent.MetaCall.value)
+                    self.release()
+                    QCoreApplication.sendPostedEvents(window, QEvent.UpdateRequest.value)
         return True
 
 

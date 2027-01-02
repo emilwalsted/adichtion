@@ -167,11 +167,12 @@ def test_bench_pan_drives_the_window_and_reports_only_numbers(synthetic, tmp_pat
     cli_main(["bench", str(path), "--pan", "6", "--json"])
     r = json.loads(capsys.readouterr().out)["pan"]
     assert r["scenario"]["pan_steps"] == 6 and r["scenario"]["zoom_steps"] == 3 and r["scenario"]["channels_shown"] == 4
+    assert r["scenario"]["kept_in_memory"] in ("everything", "overviews", "on demand") and r["scenario"]["loaded"] == 1
     assert r["events"]["input.swipe"]["count"] == 6 and r["events"]["input.wheel"]["count"] == 3
     assert r["counts"]["signal.x_range"] == 9 and r["counts"]["paint.plot"] > 0
     cli_main(["bench", str(path), "--pan", "4"])
     table = capsys.readouterr().out
-    assert "pan        4 pan + 2 zoom steps" in table and "stack.x_range" in table and "counts:" in table
+    assert "pan        4 pan + 2 zoom steps" in table and "stack.x_range" in table and "counts:" in table and "kept in memory: " in table
     text = (json.dumps(r) + table).lower()
     for forbidden in ("subj-0042", "baseline", "flow", "pmo", "inh2o", str(tmp_path).lower()):
         assert forbidden not in text, forbidden
