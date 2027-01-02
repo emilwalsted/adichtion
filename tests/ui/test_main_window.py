@@ -87,8 +87,37 @@ def test_zoom_and_channel_selection(qapp, window, synthetic):
     window.show_all_channels()
     pump(qapp, 0.05)
     assert window.stack.visible_channels == [0, 1, 2, 3]
+    # every channel has the same height to draw in; the lowest row is taller by the time axis it also holds
+    assert wait_until(qapp, lambda: _spread(window.stack) <= 2.0), _spread(window.stack)
     sizes = window.stack.splitter.sizes()
-    assert max(sizes) - min(sizes) <= 1
+    assert max(sizes[:-1]) - min(sizes[:-1]) <= 1 and sizes[-1] > sizes[0] + 10
+
+
+def _spread(stack) -> float:
+    heights = [stack.plots[c].vb.height() for c in stack.visible_channels]
+    return max(heights) - min(heights)
+
+
+def test_the_rows_stay_equal_until_the_user_drags_one(qapp, window, synthetic):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    assert wait_until(qapp, lambda: _spread(st) <= 2.0), _spread(st)
+    before = st.height()
+    window.resize(1400, 1300)                                  # a splitter alone would stretch the time axis' share too
+    assert wait_until(qapp, lambda: st.height() > before + 200 and _spread(st) <= 2.0), (st.height(), _spread(st))
+    sizes = st.splitter.sizes()
+    st.splitter.moveSplitter(sizes[0] + 80, 1)                 # what dragging the first handle does
+    st.splitter.splitterMoved.emit(sizes[0] + 80, 1)
+    pump(qapp, 0.1)
+    dragged = st.splitter.sizes()
+    assert dragged[0] >= sizes[0] + 70
+    window.resize(1400, 1290)
+    pump(qapp, 0.2)
+    assert st.splitter.sizes()[0] > st.splitter.sizes()[1] + 50      # the user's own heights are left alone
+    # rows at their minimum height (many channels: the stack scrolls) have the same height to draw in as well
+    window.resize(1400, 320)
+    st.equalize()
+    assert wait_until(qapp, lambda: _spread(st) <= 2.0), _spread(st)
 
 
 def test_exports_write_the_selection(qapp, window, synthetic, tmp_path):
@@ -194,6 +223,23 @@ def test_the_export_can_be_cancelled_and_leaves_no_file(qapp, window, synthetic,
     window.run_export(ExportRequest(path=path, fmt="txt", selections=window.timeline.selections(0.0, 1.0), channels=[0],
                                     scope_label="selection"))
     assert wait_until(qapp, lambda: "Exported 1,000 rows" in window.statusBar().currentMessage(), timeout=30)
+
+
+def test_nothing_of_qt_holds_on_to_what_the_worker_thread_lets_go_of(qapp, window, synthetic, tmp_path, monkeypatch):
+    """The dialog's Cancel was connected to the event's own ``set``.  PySide keeps a weak reference to the object behind
+    such a slot and takes the connection down when it goes; the worker thread was often the last to let go of the
+    event, so that happened on the worker thread while the GUI thread deleted the dialog (a crash after an export)."""
+    import weakref
+    window.open_file_sync(synthetic["path"])
+    gate, reached = _slow_export(monkeypatch, 5)
+    path = str(tmp_path / "h.csv")
+    window.run_export(ExportRequest(path=path, fmt="csv", selections=window.timeline.selections(0.0, 10.0), channels=[0],
+                                    scope_label="selection"))
+    assert wait_until(qapp, reached.is_set, timeout=20)
+    assert weakref.getweakrefcount(window._export_cancel) == 0
+    gate.set()
+    assert wait_until(qapp, lambda: "Exported 10,000 rows" in window.statusBar().currentMessage(), timeout=30)
+    window._cancel_export()                                     # a click that arrives after the end: nothing to cancel
 
 
 def test_a_failed_export_still_reports_and_leaves_the_old_file(qapp, window, synthetic, tmp_path, monkeypatch):

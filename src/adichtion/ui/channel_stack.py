@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 from functools import partial
 from typing import Optional
 
@@ -39,14 +40,19 @@ RENDER_DEBOUNCE_MS = 60
 RENDER_MAX_WAIT_MS = 150        # a hand that keeps moving still gets a pass this often (the debounce alone would wait for it to stop)
 COARSE_SYNC_BUDGET_MS = 8.0     # the coarse picture is drawn with the move itself only while a pass takes less than this
 COARSE_SYNC_MIN_GAP_S = 0.016   # ...and at most once per frame: a burst of queued inputs leaves the rest to the debounced pass
+BARE_AXIS_HEIGHT = 6            # height (px) of the bottom axis of every plot but the lowest: its ticks alone
 AXIS_MIN_WIDTH = 44             # floor (px) of the shared left-axis width
 AXIS_STEP = 4                   # the shared width moves in steps, and only shrinks past AXIS_HYSTERESIS,
 AXIS_HYSTERESIS = 12            # so it does not shift the plots on every y-zoom
 CLICK_SLOP_PX = 4               # a drag shorter than this is a click, not an interval
 RENDER_MARGIN = 0.25            # fraction of the visible span decoded on each side, for small pans
-RENDER_LEAD = 0.5               # ...and on the side a pan is heading for
-RENDER_AHEAD = 0.15             # while panning, the next curve is asked for when the decoded one ends this close ahead of the view
+RENDER_LEAD = 0.5               # ...and on the side a pan is heading for, at least
+RENDER_AHEAD = 0.15             # while panning, the next curve is asked for when the decoded one ends this close ahead of the view, at least
+RENDER_LEAD_MAX = 6.0           # a faster pan looks further ahead (ChannelStack._look_ahead), up to these
+RENDER_AHEAD_MAX = 3.0
 MOVE_RUN_GAP_MS = 300           # moves further apart than this are separate moves, not one run with a pace and a speed
+PAN_WINDOW_S = 0.25             # the speed of a pan is the distance covered over this long
+PAN_STEP_S = 0.004              # moves handled within this long of each other are one step: inputs that had queued up
 SETTLE_GAPS = 1.5               # the view has come to rest when no move came for this many of the run's gaps (at least the debounce)
 SETTLE_MAX_MS = 200
 DETAIL_KEEP_DENSITY = 0.125     # a decoded curve stays on screen through a zoom-in until it is this coarse against the pixels
@@ -694,10 +700,13 @@ class ChannelStack(QWidget):
         self._held: dict[int, tuple] = {}       # decoded curves that arrived mid-move, per channel: shown with the next move
         self._last_range: Optional[tuple[float, float]] = None
         self._pan_dir = 0                       # +1 / -1 while the view is being panned later / earlier, 0 otherwise (a zoom, a jump)
-        self._pan_speed = 0.0                   # ...and how fast, in views per second (smoothed over the last moves)
-        self._last_move = 0.0                   # when the view last moved (perf_counter)
-        self._move_gap = 0.0                    # seconds between the moves of the run under way (smoothed; 0: a single move)
+        self._pan_speed = 0.0                   # ...and how fast, in views per second (the distance over PAN_WINDOW_S)
+        self._clock = time.perf_counter         # the clock the moves are timed by (the tests set their own)
+        self._last_move = 0.0                   # when the view last moved
+        self._moves: deque = deque()            # the run of moves under way: [time of the step's first move, of its last, x0, direction]
+        self._move_gap = 0.0                    # the longest time between two steps of the run (0: a single move)
         self._job_s = 0.0                       # how long the last finished render job took on its thread
+        self._job_cost = 0.0                    # ...per second of file time it decoded
         self._coarse_end = 0.0                  # when the last coarse pass finished (perf_counter)
         self._coarse_ms = 0.0                   # smoothed duration of a coarse pass (decides whether one runs with the move)
         self._axis_width = theme.PLOT_AXIS_WIDTH
@@ -730,6 +739,8 @@ class ChannelStack(QWidget):
         self.splitter.setObjectName("channelStack")
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(5)
+        self._equal = True                      # the rows share the height until the user drags one of the handles
+        self.splitter.splitterMoved.connect(self._on_row_dragged)
         # many channels at their minimum height scroll rather than squash
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -768,8 +779,10 @@ class ChannelStack(QWidget):
         self._last_range = None
         self._pan_dir = 0
         self._pan_speed = 0.0
+        self._moves.clear()
         self._move_gap = 0.0
         self._job_s = 0.0
+        self._job_cost = 0.0
         self._clear_plots()
         self.file = f
         self.timeline = Timeline(f) if f is not None else None
@@ -905,7 +918,7 @@ class ChannelStack(QWidget):
                 ax.setHeight(None)
             else:
                 ax.setLabel(None)
-                ax.setHeight(6)
+                ax.setHeight(BARE_AXIS_HEIGHT)
             if master is None:
                 master = p
                 p.vb.setXLink(None)
@@ -925,10 +938,35 @@ class ChannelStack(QWidget):
         self._schedule_render()
 
     def equalize(self) -> None:
+        """Give every shown channel the same height to draw in.  The lowest row holds the time axis as well, so it is
+        that much taller (also when the rows are at their minimum height and scroll)."""
+        self._equal = True
         n = len(self._visible)
-        if n:
-            h = max(self.scroll.viewport().height(), n * theme.PLOT_ROW_MIN_HEIGHT)
-            self.splitter.setSizes([h // n] * n)
+        if not n:
+            return
+        extra = self._time_axis_extra()
+        for c in self._visible:
+            low = theme.PLOT_ROW_MIN_HEIGHT + (extra if c == self._visible[-1] else 0)
+            if self.plots[c].minimumHeight() != low:
+                self.plots[c].setMinimumHeight(low)
+        room = max(self.scroll.viewport().height() - (n - 1) * self.splitter.handleWidth(), n * theme.PLOT_ROW_MIN_HEIGHT + extra)
+        row = (room - extra) // n
+        self.splitter.setSizes([row] * (n - 1) + [row + extra])
+
+    def _time_axis_extra(self) -> int:
+        """How much taller the time axis under the lowest plot is than the bare tick strip under the others."""
+        return max(0, int(round(self.plots[self._visible[-1]].item.getAxis("bottom").minimumHeight())) - BARE_AXIS_HEIGHT)
+
+    def _keep_equal(self) -> None:
+        """A splitter stretches its rows in proportion, the time axis with them, and the axis is only as tall as its
+        text once that has been measured: rows the user has not dragged are made equal again when things are quiet."""
+        if self._equal and self._visible:
+            heights = [self.plots[c].vb.height() for c in self._visible]
+            if max(heights) - min(heights) > 2.0:
+                self.equalize()
+
+    def _on_row_dragged(self, *args) -> None:
+        self._equal = False                     # the user's own heights: nothing evens them out any more
 
     def _master(self) -> Optional[ChannelPlot]:
         return self.plots[self._visible[0]] if self._visible else None
@@ -1056,22 +1094,37 @@ class ChannelStack(QWidget):
             self._schedule_render()
 
     def _note_move(self, x0: float, x1: float) -> None:
-        """Which way the view is being panned: a move of less than a screen that keeps the span.  The decoded curve is
-        then asked for further ahead on that side (``RENDER_LEAD``) and before the view reaches its end (``RENDER_AHEAD``)."""
+        """Which way the view is being panned, how fast and at what pace.  A pan is a move of less than a screen that
+        keeps the span.  Its speed is the distance covered over ``PAN_WINDOW_S``: the distance of one move over the time
+        since the one before says little, because inputs that queued up behind a slow frame are handled back to back
+        (a slow swipe then looked like a flick, and got no decoding at all).  Such moves count as one step."""
         last, self._last_range = self._last_range, (x0, x1)
-        now = time.perf_counter()
+        now = self._clock()
         dt, self._last_move = now - self._last_move, now
-        in_run = dt * 1000.0 < MOVE_RUN_GAP_MS              # one of a run of moves: its pace and speed count
-        self._move_gap = (0.5 * (self._move_gap + dt) if self._move_gap else dt) if in_run else 0.0
-        self._pan_dir = 0
+        span, d = x1 - x0, 0
         if last is not None:
-            span, shift = x1 - x0, x0 - last[0]
+            shift = x0 - last[0]
             if abs(span - (last[1] - last[0])) <= 1e-6 * max(span, 1e-9) and 0.0 < abs(shift) < span:
-                self._pan_dir = 1 if shift > 0 else -1
-                if in_run:
-                    self._pan_speed = 0.5 * (self._pan_speed + abs(shift) / span / max(dt, 1e-3))
-                    return
-        self._pan_speed = 0.0
+                d = 1 if shift > 0 else -1
+        run = self._moves
+        if dt * 1000.0 >= MOVE_RUN_GAP_MS:
+            run.clear()                         # the hand had stopped: a new run, with no pace and no speed yet
+        if run and now - run[-1][1] < PAN_STEP_S and run[-1][3] == d:
+            run[-1][1:3] = now, x0
+        else:
+            run.append([now, now, x0, d])
+        while len(run) > 2 and now - run[0][0] > PAN_WINDOW_S:
+            run.popleft()
+        steps = list(run)
+        self._move_gap = max((b[1] - a[1] for a, b in zip(steps, steps[1:])), default=0.0)
+        self._pan_dir, self._pan_speed = d, 0.0
+        if d:
+            first = len(steps) - 1              # where this pan began: a turn or a zoom before it has no part in its speed
+            while first > 0 and steps[first - 1][3] == d:
+                first -= 1
+            took = steps[-1][0] - steps[first][0]
+            if took > 0.0:
+                self._pan_speed = abs(steps[-1][2] - steps[first][2]) / span / took
 
     #: Most steps the time scroll bar is given (QScrollBar is int32; the scale keeps hours-long files inside it).
     HBAR_STEPS = 1_000_000
@@ -1246,9 +1299,18 @@ class ChannelStack(QWidget):
             self._timer.start()
 
     def _too_fast(self) -> bool:
-        """Whether the view is panned faster than a decoded curve could follow: by the time a pass like the last one
-        was done, the view would have left the span it decodes."""
-        return bool(self._pan_dir) and self._pan_speed * self._job_s > RENDER_LEAD
+        """Whether the view is panned faster than the decoding can follow: one second of panning brings more file time
+        than a worker decodes in one (going by what the last pass cost), so whatever it is asked for comes too late."""
+        x0, x1 = self.view_range()
+        return bool(self._pan_dir) and self._pan_speed * self._job_cost * (x1 - x0) > 0.9
+
+    def _look_ahead(self) -> tuple[float, float]:
+        """For a pass made while panning, in fractions of the view: how close ahead the decoded curve may end before the
+        next one is asked for, and how far ahead that one reaches.  Both follow from the time it takes until a curve
+        asked for now is on screen (the wait for the pass, two frames, the decoding) at the speed of the pan."""
+        wait = RENDER_MAX_WAIT_MS / 1000.0 + 2.0 * self._move_gap + 1.5 * self._job_s
+        ahead = min(RENDER_AHEAD_MAX, max(RENDER_AHEAD, self._pan_speed * wait))
+        return ahead, min(RENDER_LEAD_MAX, max(RENDER_LEAD, 2.0 * ahead))
 
     def _coarse_pass(self) -> list[int]:
         """Draw the block-index envelope for every shown channel whose decoded curve does not cover the view, and
@@ -1323,13 +1385,13 @@ class ChannelStack(QWidget):
         lead_l = lead_r = RENDER_MARGIN
         if not settled and self._pan_dir:
             # panning: the curve is wanted before the view runs off the one on screen, and further on that side
-            ahead = span * RENDER_AHEAD
-            a0, a1 = (x0, min(tl.duration_s, x1 + ahead)) if self._pan_dir > 0 else (max(0.0, x0 - ahead), x1)
+            ahead, lead = self._look_ahead()
+            a0, a1 = (x0, min(tl.duration_s, x1 + span * ahead)) if self._pan_dir > 0 else (max(0.0, x0 - span * ahead), x1)
             pending = [c for c in self._visible if not self.plots[c].detail_covers(a0, a1, width)]
             if self._pan_dir > 0:
-                lead_r = RENDER_LEAD
+                lead_r = lead
             else:
-                lead_l = RENDER_LEAD
+                lead_l = lead
             if pending and self._too_fast():
                 # a flick over blocks that are slow to decode: the view would have left the curve before it came, and
                 # the decoding would only take time from the drawing.  The pass after the last move asks for it
@@ -1397,10 +1459,12 @@ class ChannelStack(QWidget):
             self._request_prefetch(c, a, b, x0, x1)
 
     def _on_done(self, job_id: int, kind: str, result, error) -> None:
-        if kind == "render" and self._render_live is not None and job_id == self._render_live[0]:
+        live = self._render_live
+        if kind == "render" and live is not None and job_id == live[0]:
             self._render_live = None
-        if kind == "render" and result is not None and job_id == self._render_job:
-            self._job_s = float(result[1])          # what a pass costs here and now (decides whether a flick gets one)
+            if result is not None:                  # what a pass costs here and now (how far ahead a pan looks, whether a flick gets one)
+                self._job_s = float(result[1])
+                self._job_cost = self._job_s / max(live[2] - live[1], 1e-9)
         if error and kind == "render":
             print(error)
 
@@ -1412,6 +1476,7 @@ class ChannelStack(QWidget):
     def _update_axis_width(self) -> None:
         with perf.quiet_span("stack.axis_width"):
             self._update_axis_width_now()
+            self._keep_equal()
 
     def _update_axis_width_now(self) -> None:
         """Every channel gets the width the widest tick labels among them need (no loose gap

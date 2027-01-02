@@ -1,6 +1,8 @@
 """The decoded curve stays on screen while the view moves: a pan past its end or a zoom draws only the strip it does
 not reach the quick way (never the whole view from the block index again), the decoding keeps up with a hand that does
 not stop, and a curve that arrives mid-move goes on screen with the next move's repaint."""
+import time
+
 import numpy as np
 import pytest
 
@@ -251,30 +253,83 @@ def test_the_visible_y_range_counts_the_strip(qapp, window, long_doc):
     assert len(ey) and lo == pytest.approx(min(5.0, ey.min())) and hi == pytest.approx(max(5.0, ey.max()))
 
 
+class _Clock:
+    """The clock the stack times its moves by, set by the test: nothing here depends on the machine's pace."""
+
+    def __init__(self, st):
+        self.t = time.perf_counter() + 1000.0       # after every move made so far
+        st._clock = lambda: self.t
+
+    def pan(self, st, fraction, after_s):
+        self.t += after_s
+        st._master().vb.pan_fraction(fraction)
+
+
+def test_the_speed_of_a_pan_is_the_distance_over_a_while_not_the_last_move(qapp, window, long_doc):
+    """Inputs queue up behind a slow frame and are then handled back to back.  The distance of one of them over the time
+    since the one before made a slow swipe look like a flick of hundreds of views per second."""
+    st = _open(qapp, window, long_doc, 100.0, 120.0)
+    c = _Clock(st)
+    c.pan(st, 0.01, 10.0)
+    assert (st._pan_dir, st._pan_speed, st._move_gap) == (1, 0.0, 0.0)          # a single move has no speed and no pace yet
+    for _ in range(12):                             # a frame of 30 ms, then the two inputs that queued up behind it
+        c.pan(st, 0.01, 0.030)
+        c.pan(st, 0.01, 0.0002)
+    assert st._pan_speed == pytest.approx(0.02 / 0.0302, rel=0.05)              # 0.66 views per second, as the hand moves
+    assert st._move_gap == pytest.approx(0.0302, abs=1e-3)                      # the pace of the frames, not of the inputs
+    # a turn: the way so far has no part in the speed the other way, the pace goes on
+    c.pan(st, -0.01, 0.030)
+    assert st._pan_dir == -1 and st._pan_speed == 0.0 and st._move_gap > 0.02
+    c.pan(st, -0.02, 0.030)
+    assert st._pan_speed == pytest.approx(0.02 / 0.030, rel=0.01)
+    # a zoom has no direction and no speed
+    c.t += 0.030
+    st.zoom_in()
+    assert st._pan_dir == 0 and st._pan_speed == 0.0 and st._move_gap > 0.02
+    # after a pause everything starts again
+    c.pan(st, 0.01, 1.0)
+    assert (st._pan_dir, st._pan_speed, st._move_gap) == (1, 0.0, 0.0) and len(st._moves) == 1
+
+
+def test_a_fast_pan_asks_further_ahead(qapp, window, long_doc):
+    """How close ahead the curve may end before the next one is asked for, and how far that one reaches, follow from how
+    far the view gets while it is made."""
+    st = _open(qapp, window, long_doc, 20.0, 40.0)
+    c = _Clock(st)
+    st._job_s, st._job_cost = 0.02, 0.0005
+    c.pan(st, 0.01, 10.0)
+    assert st._look_ahead() == (channel_stack.RENDER_AHEAD, channel_stack.RENDER_LEAD)        # a single move: the fixed margins
+    for _ in range(10):
+        c.pan(st, 0.05, 0.016)                      # three views per second
+    ahead, lead = st._look_ahead()
+    assert ahead == pytest.approx(3.125 * (0.15 + 2 * 0.016 + 0.03), rel=0.02) and lead == pytest.approx(2 * ahead)
+    st._render_live = None
+    st._render_now(settled=False)
+    x0, x1 = st.view_range()
+    job, a, b = st._render_live
+    assert a == pytest.approx(x0 - 5.0) and b == pytest.approx(x1 + 20.0 * lead)
+    c.pan(st, 0.9, 0.016)                           # and never further than the limits
+    assert st._look_ahead()[0] <= channel_stack.RENDER_AHEAD_MAX and st._look_ahead()[1] <= channel_stack.RENDER_LEAD_MAX
+
+
 def test_a_flick_too_fast_for_the_decoding_waits_for_the_last_move(qapp, window, long_doc):
     """Mid-move decoding is for curves that can arrive before the view has left them; a flick across blocks that are
     slow to decode would only take time from the drawing."""
-    import time
     st = _open(qapp, window, long_doc, 100.0, 120.0)
-    assert st._job_s > 0.0                          # the pass that decoded the view was timed on its thread
-    vb = st._master().vb
-    st._last_move = 0.0
-    vb.pan_fraction(0.1)
-    assert st._pan_speed == 0.0                     # a single move after a rest has no speed yet
-    st._last_move = time.perf_counter() - 0.02      # (the gap between the moves is set, not slept: no machine's pace)
-    vb.pan_fraction(0.1)
-    st._last_move = time.perf_counter() - 0.02
-    vb.pan_fraction(0.1)                            # 106 to 126 s: a second past the decoded curve
-    assert 0.3 < st._pan_speed < 5.1                # a tenth of the view per 20 ms or more, smoothed: views per second
+    assert st._job_s > 0.0 and st._job_cost > 0.0   # the pass that decoded the view was timed on its thread
+    c = _Clock(st)
+    for after in (10.0, 0.02, 0.02, 0.02):          # a tenth of the view per 20 ms: five views a second, to 108 s
+        c.pan(st, 0.1, after)
+    assert st._pan_speed == pytest.approx(5.0, rel=0.01)
     job = st._render_job
-    st._pan_speed, st._job_s = 3.0, 0.5             # three views a second, half a second per pass: gone before it comes
+    st._job_cost = 0.05                             # a second of decoding per 20 s of file: one view a second, five are wanted
     st._render_now(settled=False)
     assert st._render_job == job
-    st._job_s = 0.01                                # a pass of 10 ms does arrive in time
+    st._job_cost = 0.0005                           # a hundred views a second: it keeps up
     st._render_now(settled=False)
     assert st._render_job != job
     job = st._render_job
-    st._pan_speed, st._job_s = 3.0, 0.5
+    st._job_cost = 0.05
     st._render_live = None
     st._render_now(settled=True)                    # and the pass after the last move always asks
     assert st._render_job != job
@@ -285,7 +340,6 @@ def test_a_flick_too_fast_for_the_decoding_waits_for_the_last_move(qapp, window,
 def test_slow_frames_are_not_mistaken_for_a_stop(qapp, window, long_doc, monkeypatch):
     """When a frame takes longer than the debounce, the timer fires between two moves of a steady scroll.  The pace of
     the moves tells that apart from a stop, so the y-axes are not fitted (and no decoding is restarted) on every move."""
-    import time
     st = _open(qapp, window, long_doc, 100.0, 120.0)
     seen = []
     monkeypatch.setattr(st, "_render_now", lambda settled=True: seen.append(settled))
@@ -303,14 +357,3 @@ def test_slow_frames_are_not_mistaken_for_a_stop(qapp, window, long_doc, monkeyp
     st._move_gap, st._last_request = 5.0, time.perf_counter() - 0.25       # never waits longer than SETTLE_MAX_MS
     st._render()
     assert seen[-1] is True
-    monkeypatch.undo()
-    vb = st._master().vb
-    st._last_move = 0.0
-    vb.pan_fraction(0.01)
-    assert st._move_gap == 0.0                                             # the first move of a run has no pace yet
-    st._last_move = time.perf_counter() - 0.03
-    vb.pan_fraction(0.01)
-    assert 0.03 <= st._move_gap < 0.3
-    st._last_move = time.perf_counter() - 1.0                              # a pause: the next move starts a new run
-    vb.pan_fraction(0.01)
-    assert st._move_gap == 0.0

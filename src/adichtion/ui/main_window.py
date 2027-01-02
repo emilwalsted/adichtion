@@ -715,9 +715,17 @@ class MainWindow(QMainWindow):
         dlg.setMinimumDuration(300)
         dlg.setAutoClose(False)                     # the dialog is closed by _finish_export, not when the bar fills
         dlg.setAutoReset(False)
-        dlg.canceled.connect(cancel.set)
+        dlg.canceled.connect(self._cancel_export)   # a method of the window, never the event's own: see _cancel_export
         dlg.setValue(0)
         self._export_dialog = dlg
+
+    def _cancel_export(self) -> None:
+        """The dialog's Cancel.  The signal is connected to this method of the window, not to ``cancel.set``: PySide
+        watches the object behind a bound method that is no QObject with a weak reference, and when the worker thread
+        is the last to let go of the event, that reference takes the connection down on the worker thread while the
+        GUI thread deletes the dialog.  It crashed about once in 200 exports."""
+        if self._export_cancel is not None:
+            self._export_cancel.set()
 
     def _export_progress(self, done: int, total: int) -> None:
         dlg, req = self._export_dialog, self._export_request

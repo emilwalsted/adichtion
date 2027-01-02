@@ -39,6 +39,13 @@ class TimedAxisMixin:
         with perf.quiet_span("axis.draw_specs"):
             return super().generateDrawSpecs(p)
 
+    def drawPicture(self, p, axisSpec, tickSpecs, textSpecs):
+        """The grid lines with a clip of their own.  Without one Qt draws a thin translucent line through its general
+        path, pixel by pixel; with a clip that lies inside the widget it takes the direct one, which is about ten times
+        as fast for exactly the same pixels.  (pyqtgraph sets a clip itself, but after the lines, for the text.)"""
+        p.setClipRect(self.boundingRect().toAlignedRect().adjusted(-2, -2, 2, 2))     # the axis line lies on the edge
+        super().drawPicture(p, axisSpec, tickSpecs, textSpecs)
+
 
 class TimedAxis(TimedAxisMixin, pg.AxisItem):
     """The plain axis (the bottom time axis) with the timing hooks."""
