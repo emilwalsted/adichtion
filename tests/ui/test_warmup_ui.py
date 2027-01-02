@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QTimer
 
 from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
@@ -86,7 +86,7 @@ def test_the_status_bar_shows_the_percentage_while_it_runs(qapp, window, big):
 def test_switching_it_off_stops_the_sweep_and_the_choice_is_remembered(qapp, window, doc):
     window.act_warmup.setChecked(False)
     assert window.stack.warmup_enabled is False
-    assert QSettings("adichtion", "adichtion-tests").value("view/warmup", True, type=bool) is False
+    assert window.settings.value("view/warmup", True, type=bool) is False
     window.open_file_sync(doc)
     quick(window.stack.warmer)
     pump(qapp, 0.6)

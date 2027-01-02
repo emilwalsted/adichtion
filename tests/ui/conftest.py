@@ -10,7 +10,9 @@ sys.path.insert(0, os.path.dirname(__file__))          # `from helpers import ..
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 os.environ.setdefault("ADICHTION_THEME", "light")
-os.environ["ADICHTION_SETTINGS_APP"] = "adichtion-tests"      # never the user's real settings, on any OS
+# never the user's real settings, on any OS.  Processes that run parts of these tests side by side need a name each
+# (on macOS the settings are one file per name, whatever HOME says): ADICHTION_TEST_SETTINGS=adichtion-tests-2 pytest ...
+os.environ["ADICHTION_SETTINGS_APP"] = os.environ.get("ADICHTION_TEST_SETTINGS", "adichtion-tests")
 
 pytest.importorskip("PySide6")
 pytest.importorskip("pyqtgraph")
@@ -32,7 +34,7 @@ def _isolated_settings(tmp_path_factory):
 def _clean_settings():
     """Every test starts with empty settings (recent files, export choices, view toggles)."""
     from PySide6.QtCore import QSettings
-    QSettings("adichtion", "adichtion-tests").clear()
+    QSettings("adichtion", os.environ["ADICHTION_SETTINGS_APP"]).clear()
     yield
 
 

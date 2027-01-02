@@ -137,18 +137,19 @@ def packbits_decode(src: bytes | memoryview) -> bytes:
     -128 -> ``1 - n`` repeats); LabChart emits it, and treating it as a no-op
     loses 129 bytes and corrupts the upper bit planes of the block."""
     src = bytes(src)
-    out = bytearray()
+    out: list[bytes] = []
+    add = out.append
     i, n = 0, len(src)
     while i < n:
         k = src[i]
-        i += 1
         if k < 128:
-            out += src[i:i + k + 1]
-            i += k + 1
+            j = i + k + 2
+            add(src[i + 1:j])
+            i = j
         else:
-            out += src[i:i + 1] * (257 - k)
-            i += 1
-    return bytes(out)
+            add(src[i + 1:i + 2] * (257 - k))
+            i += 2
+    return b"".join(out)
 
 
 def packbits_encode(data: bytes) -> bytes:
@@ -204,26 +205,70 @@ def unpack_planes(buf: bytes, n_planes: int, n_samples: int, word_reversed: bool
     return bits[:, :n_samples]
 
 
+def _plane_matrix(buf: bytes, n_planes: int, n_samples: int, word_reversed: bool = False) -> np.ndarray:
+    """The ``(n_planes, bytes)`` of a buffer by the rules of :func:`unpack_planes`: its own plane size where that
+    differs, zeros where it is cut short, whole words only for the float32 convention, and the same error when the
+    planes are too small for the samples."""
+    pb = plane_bytes(n_samples)
+    if len(buf) % n_planes == 0 and len(buf) // n_planes != pb:
+        pb = len(buf) // n_planes
+    need = n_planes * pb
+    if len(buf) < need:
+        buf = buf + bytes(need - len(buf))
+    planes = np.frombuffer(buf, dtype=np.uint8, count=need).reshape(n_planes, pb)
+    if word_reversed:
+        planes = planes[:, : pb // 4 * 4]
+    if planes.shape[1] * 8 < n_samples:
+        raise BlocksFormatError(f"{n_planes} bit planes of {pb} bytes cannot hold {n_samples} samples")
+    return planes
+
+
+def _transpose_bits(planes: np.ndarray) -> np.ndarray:
+    """``(8 g, bytes)`` bit planes to ``(g, 8 * bytes)`` bytes: byte ``i`` of row ``r`` holds the bits that planes
+    ``8 r`` to ``8 r + 7`` have for sample ``i``, the first plane in the lowest bit.  Eight bytes at a time, as an 8 x 8
+    bit matrix in a 64-bit word that is transposed by three rounds of exchanging bits (Hacker's Delight, 7-3): a tenth
+    of the time of unpacking every bit to a byte and shifting it into place."""
+    g, pb = planes.shape[0] // 8, planes.shape[1]
+    x = np.array(planes.reshape(g, 8, pb).transpose(0, 2, 1), order="C").view("<u8")[..., 0]
+    for shift, mask in ((7, 0x00AA00AA00AA00AA), (14, 0x0000CCCC0000CCCC), (28, 0x00000000F0F0F0F0)):
+        k = np.uint64(shift)
+        t = x >> k
+        t ^= x
+        t &= np.uint64(mask)
+        x ^= t
+        t <<= k
+        x ^= t
+    return x.view(np.uint8)
+
+
 def decode_int16_planes(buf: bytes, n_samples: int) -> np.ndarray:
     """Decode a 17-plane sign-magnitude delta buffer to int16 counts (as int32)."""
-    bits = unpack_planes(buf, INT16_PLANES, n_samples).astype(np.int64)
-    m = np.zeros(n_samples, dtype=np.int64)
-    for p in range(INT16_PLANES):
-        m |= bits[p] << p
-    d = np.where(m & 1, -(m >> 1), m >> 1)
-    x = (np.cumsum(d) + 32768) % 65536 - 32768  # int16 arithmetic wraps
-    return x.astype(np.int32)
+    planes = _plane_matrix(buf, INT16_PLANES, n_samples)
+    low = _transpose_bits(planes[:16])
+    sym = np.empty((low.shape[1], 2), dtype=np.uint8)
+    sym[:, 0], sym[:, 1] = low[0], low[1]
+    m = sym.view("<u2")[:, 0].astype(np.uint16)         # planes 0 to 15: the sign, and the magnitude less its top bit
+    negative = m & np.uint16(1)
+    m >>= np.uint16(1)
+    if planes[16].any():                                # a step of 32768 or more: rare
+        m |= np.unpackbits(planes[16], bitorder="little").astype(np.uint16) << np.uint16(15)
+    m ^= np.uint16(0) - negative                        # two's complement where the sign is set
+    m += negative
+    return np.cumsum(m[:n_samples], dtype=np.uint16).view(np.int16).astype(np.int32)       # int16 arithmetic wraps
 
 
 def decode_float32_deltas(buf: bytes, n_samples: int) -> np.ndarray:
-    """Return the stored float32 differences of a 32-plane buffer (plane 0 = bit
-    31; samples reversed within each 32-bit word).  ``d[0]`` is the first
-    sample itself."""
-    bits = unpack_planes(buf, FLOAT32_PLANES, n_samples, word_reversed=True).astype(np.uint32)[::-1]
-    v = np.zeros(n_samples, dtype=np.uint32)
-    for p in range(FLOAT32_PLANES):
-        v |= bits[p] << np.uint32(p)
-    return v.view(np.float32)
+    """Decode a 32-plane buffer to the stored float32 differences."""
+    planes = _plane_matrix(buf, FLOAT32_PLANES, n_samples, word_reversed=True)
+    words = planes.shape[1] // 4
+    # plane 31 is stored first, and the samples of a word run from its top bit down: with the planes and the bytes of
+    # every word turned round, only the order within each byte is left, which is the order of the transposed rows
+    turned = planes.reshape(FLOAT32_PLANES, words, 4)[::-1, :, ::-1].reshape(FLOAT32_PLANES, words * 4)
+    rows = _transpose_bits(turned).view("<u8").byteswap().view(np.uint8)
+    out = np.empty((rows.shape[1], 4), dtype=np.uint8)
+    for k in range(4):
+        out[:, k] = rows[k]
+    return out.view("<f4")[:n_samples, 0].astype(np.float32, copy=False)
 
 
 def decode_float32(deltas: np.ndarray, prev_last: float = 0.0) -> np.ndarray:
