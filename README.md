@@ -111,7 +111,8 @@ them, with the block labels and comment flags in a strip above the channels.
 * Scroll to zoom the time axis (at most out to the whole file) and Alt+drag or the middle
   button to pan it (all channels follow, none can leave the file); *View > Drag selects an
   interval* lets a plain drag pan instead. On a trackpad, two fingers take the picture
-  sideways with them or zoom it up and down, and a pinch zooms it as well. The
+  sideways with them or zoom it up and down, and a pinch zooms it as well (on macOS and on
+  Linux under Wayland; elsewhere a touchpad works as a wheel). The
   toolbar (icons; hover for the name and shortcut) has zoom in/out/reset, *Zoom to
   fit* (fits every channel's y-axis to the visible data once) and the *Auto zoom*
   toggle (does so after every move); the wheel over a y-axis, or the small `+ − A`
@@ -169,7 +170,7 @@ Opening a file only parses metadata; samples are decoded per storage block
 (16000 ticks, or 16000 of its own samples for a channel sampled below the tick
 rate) on demand (every block is self-contained) and cached, so a viewer can
 page through a 300 MB file freely. `AdichtFile.keep(adichtion.memory.Plan.EVERYTHING)`
-makes it keep every block it has decoded. Units are per record, as LabChart stores them.
+makes it keep every block it decodes from then on. Units are per record, as LabChart stores them.
 
 ## Command line
 

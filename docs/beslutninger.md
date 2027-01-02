@@ -32,14 +32,17 @@ Emil's choice: the movement follows the fingers one to one. A swipe used to move
 a wheel, which in a large window is more than twice as far as the fingers went, and one that was not quite level zoomed
 on the way.
 
-- **Two fingers on a trackpad take hold of the picture.** It moves as far as they do and runs on when they let go.
+- **Two fingers on a trackpad take hold of the picture.** It moves as far as they do and runs on when they let go. That takes a
+  system that says where a swipe begins and ends: macOS, and Linux under Wayland (where nothing runs on). A touchpad on
+  Windows or X11 sends what a wheel sends, and works as it did.
 - **The first 4 points decide whether a swipe is a pan or a zoom**, and it stays that to its end (`ChannelPlotWidget._swipe`).
   Nothing of the first points is lost. A zoom stops when the fingers lift; only a pan runs on.
 - **A pinch zooms around the fingers.**
-- **A pan moves by whole device pixels** and keeps the rest for the next event (`ChannelViewBox.translateBy`), so what is on
-  screen moves as it is, with nothing worked out again or rounded another way.
-- **A wheel mouse is unchanged:** it has no such phases and steps a tenth of the view per notch. Over a y-axis the wheel
-  still zooms that axis.
+- **Over a y-axis, up and down or a pinch is a zoom of that axis.** Sideways it is the same pan as over the curves.
+- **A pan moves by whole device pixels** and keeps the rest for the next event (`ChannelViewBox.translateBy`), so the curves
+  on screen move as they are, with nothing worked out again or rounded another way. The grid lines are placed anew with every move,
+  as before.
+- **A wheel mouse is unchanged:** it has no such phases and steps a tenth of the view per notch.
 - **Tried with synthetic events only** (`tests/ui/test_gestures.py`), not yet with a real finger, nor on Windows or Linux.
 
 ## 2027-01-02 (4) — One paint of the window per move
@@ -52,7 +55,8 @@ scroll ran at 23 pictures a second.
   picture still needs (the curves, see (2)) is made in the same turn, once for however many moves it is of.
 - **Less work per plot, with the same pixels:** the grid lines are worked out once for all plots (`TimedAxis`) and drawn
   with a clip, which makes Qt take its fast path; the axis label is set again only when it changes; items that never draw are
-  not asked to; the cursor and an interval repaint only the strips they leave and reach.
+  not asked to; nothing of the window is drawn underneath a plot, where a point is a whole number of pixels; the cursor and
+  an interval repaint only the strips they leave and reach.
 - **The panels are quiet:** the numbers beside the plots change without a new layout of the window (`QuietLabel`,
   `DataPanel._lay_out`).
 - **Plots that are scrolled out of sight stay behind** while the view moves (`ChannelViewBox.behind`) and are brought to
@@ -61,9 +65,9 @@ scroll ran at 23 pictures a second.
   height from the curve.
 
 Measured in a real window (Apple M4, 60 Hz, 1710 x 1040 points at two pixels per point), a 30 min recording of nine channels at
-4 kHz: 60 pictures a second while scrolling and zooming, where it was 22 to 26; 21 channels likewise, and 59 from the
-moment the file opens, where it was 5. A click on a channel shows in 22 ms (73), an interval follows the mouse at 60
-pictures a second (24), a channel is switched on or off in 25 to 47 ms (160).
+4 kHz: 60 pictures a second while scrolling and zooming, where it was 22 to 26; 21 channels likewise, and 58 from the
+moment the file opens, where it was 5. A click on a channel shows in 22 to 28 ms (73), an interval follows the mouse at 60
+pictures a second (24), a channel is switched on or off in 20 to 57 ms (160).
 
 **Tried in prototypes and not taken:** pyqtgraph's OpenGL switch (38 to 39 pictures a second, slower than this), one
 `QGraphicsScene` for all the plots (12 ms per picture for nine channels, no better than plots without the waste), and two or
@@ -102,9 +106,16 @@ the same picture as the move; what has to be decoded first cannot, however good 
     one are decoded as before, and blocks beside the view ahead of time.
   - *On demand:* the small summaries alone, as in 1.2.0.
 - **It can change while the file is open.** The memory is looked at every 2 s, and every quarter of a second during the
-  loading. When it has become short, the samples are given back, and the next time the finer summaries. They are not taken
-  again until the file is opened again or *View, Load the recording in the background* is switched on anew. If an
-  allocation fails all the same, the plan becomes *overviews* and nothing is lost.
+  loading, whatever the user is doing. When it has become short, the samples are given back, and the next time the finer
+  summaries. They are not taken again until the file is opened again or *View, Load the recording in the background* is
+  switched on anew. If an allocation fails all the same, the plan goes the same way down: to *overviews* when there is no
+  room for the samples, to *on demand* when there is none for the finer summaries. Nothing is lost.
+- **When another file is opened, the memory of the one before goes back first**, so the new plan is made from what is free
+  then.
+- **A block that cannot be decoded** (a damaged file) is passed over and not tried again. The channel it belongs to keeps the
+  coarse curve of the block index in views so wide that a pixel spans a quarter of a block or more. After 200 such blocks in a
+  row the loading is given up (the file is gone, or was cut short): what has been loaded is still shown, and
+  the memory is still looked after.
 - **What is given back is free for other programs at once.** The samples and the summaries lie in pages of their own
   (`memory.pages`). macOS keeps numpy's own arrays of these sizes for the program after they are freed: 0.7 GB stayed when
   a 2.2 GB recording had given its overviews back and was closed. Now the whole process is down to 33 MB.
@@ -120,7 +131,9 @@ the same picture as the move; what has to be decoded first cannot, however good 
   into a column of pixels. All the records of a channel lie end to end, so a wide view of hundreds of records takes no
   longer than one of a single record.
 - **Nothing changes for the library and the command line:** `AdichtFile.plan` is *on demand* until a program asks for more
-  with `AdichtFile.keep`.
+  with `AdichtFile.keep`. The one exception is a file whose `Map` stream can only be scanned. Its blocks now leave summaries
+  when they are decoded, as those of every other file always did, and `Record.overview(from_summaries=True)` and
+  `summary_overview` answer from them: envelopes up to one summary bucket wider than from the samples.
 - **The values are the same** whatever the plan (`tests/test_memory.py`, `tests/ui/test_from_memory.py`).
 
 ## 2027-01-02 (1) — The bit planes are transposed 64 bits at a time

@@ -18,7 +18,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 - When a file cannot be read, the command line now shows what its header says before the error: the signature,
   the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
   the magic and version of the Map stream when the container opens (`container.header_summary`).
-- **A pinch on a trackpad zooms the time axis** around the fingers.
+- **A pinch on a trackpad zooms the time axis** around the fingers, and over a y-axis that axis.
 - `AdichtFile.keep(plan)` and `adichtion.memory`: how much of what has been decoded stays in memory. A program that uses
   the library gets what it got before, a block cache with a limit, until it asks for more. `AdichtFile.held` gives a
   stretch of the samples that are kept, without a copy.
@@ -28,13 +28,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - **The viewer shows the recording at full resolution while it moves.** A curve is drawn with one stroke for each column
-  of the screen's pixels, from the lowest to the highest point the samples reach in it, and it no longer turns coarse
-  during a scroll or a zoom. The old curves were made for half the resolution of a high-density screen, and 35 to 79 %
-  of their pixels were not where the samples are. A channel with much noise looks denser than before: that is the
-  samples' own range.
-- **Scrolling and zooming are smooth:** 60 pictures a second where there were 22 to 26, for 9 channels and for 21
-  (measured on an Apple M4 with a 60 Hz screen). Clicks, intervals, and switching channels on and off are more than twice
-  as fast, and all channels move in the same picture.
+  of the screen's pixels, from the lowest to the highest point the samples reach in it, and once the recording is in
+  memory it no longer turns coarse during a scroll or a zoom. The old curves were made for half the resolution of a
+  high-density screen, and 35 to 79 % of their pixels were not where the samples are. A channel with much noise looks
+  denser than before: that is the samples' own range.
+- **Scrolling and zooming are smooth:** 60 pictures a second with 9 channels, where there were 22 to 26, and the same with
+  21 (measured on an Apple M4 with a 60 Hz screen). Clicks, intervals, and switching channels on and off are more than
+  twice as fast, and all channels move in the same picture.
 - **A recording is loaded into memory when it is opened, when there is room for it.** What it takes is compared with the
   memory that is free: a recording too large for that keeps its min/max overviews in memory and has its samples read as
   they are needed, and one too large for the overviews is shown as before. Memory is given back when it becomes short
@@ -42,7 +42,8 @@ versions follow [Semantic Versioning](https://semver.org/).
   Index in the background* is now called *Load the recording in the background*; the choice made there is kept.
 - **Two fingers on a trackpad move the picture exactly as far as they go**; it used to move more than twice as far in a
   large window. A swipe is either a pan or a zoom to its end, so one that is not quite level no longer zooms on the way.
-  A mouse wheel works as before.
+  This is for systems that say where a swipe begins and ends: macOS, and Linux under Wayland. A mouse wheel, and a
+  touchpad on Windows or X11, works as before.
 - The sample decoders are two to three times as fast, with the same samples to the bit.
 - The definitions of the calculated channels are worked out while you are not moving about in the recording, on one
   processor core instead of all of them.

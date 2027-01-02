@@ -60,7 +60,9 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
   to the view. **Prefetch** (`ChannelStack._request_prefetch`, after a detail pass that needed decoded samples) caches the
   blocks half a screen to each side, nearest first. With `Plan.EVERYTHING` both go on while the user moves, with half a core
   (`MOVING_DUTY`); otherwise they wait until `Activity` has been quiet (`IDLE_S` 0.4 s, prefetch `PREFETCH_IDLE_S`
-  0.12 s). At rest they use one core (`DUTY`). They stop at `stale()` and report `(done, total)` for the status bar.
+  0.12 s). At rest they use one core (`DUTY`). They stop at `stale()` and report `(done, total)` for the status bar. A block that
+  cannot be decoded is passed over for good (`_bad`), and `MAX_FAILURES` of them in a row end the decoding (`given_up`), not
+  the job: it goes on looking after the memory. `finished` says that there is nothing left to wait for.
 - `perfmon.py` — `StallMonitor`, the 5 ms `QTimer` that measures the GUI thread's stalls; created by
   `MainWindow` only when `ADICHTION_PERF` is set (`adichtion.perf`, which also times `open`, `install.*`,
   `render.coarse`, `render.detail` and the plots' repaints).
@@ -71,8 +73,8 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
   `stack.x_range` (the master's signal) containing `stack.sync_hbar` and `stack.range_changed` (every
   listener of `ChannelStack.rangeChanged`), `vb.linked` and `vb.update_range` (the x-linked ViewBoxes),
   `strip.relayout`, and then `stack.one_paint`: the one paint of the window, with `curve.from_memory` (a curve made for this
-  picture) and every `frame.paint` inside (a plot's repaint, with `axis.draw_specs` around `axis.ticks`, `markers.paint`
-  and `cursor.paint` in it). Also `cursor.set`, `cursor.values`, `curve.set_data`, `plot.auto_y`,
+  picture) and every `frame.paint` inside (a plot's repaint, with `axis.draw_specs` around its `axis.ticks`, `markers.paint`
+  and `cursor.paint` in it; the grid lines the plots share work their `axis.ticks` out once, outside `axis.draw_specs`). Also `cursor.set`, `cursor.values`, `curve.set_data`, `plot.auto_y`,
   `stack.render` (the debounced pass, with `render.coarse` inside), `stack.on_progress` (a decoded curve
   arriving on the GUI thread), `stack.axis_width`. Counts: `signal.x_range` (master), `signal.x_range.all`
   (every view's), `paint.plot` (plot repaints), `render.result_stale`, `render.skipped_fast`. Events: `memory.plan` (the
@@ -100,8 +102,9 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
   which waits for `ChannelStack.activity` unless the recording is being loaded into memory. It never fills the block cache
   with blocks nobody asked for (`decode_block(cache=False)`). `Warmer.cancel()` is called before the file is closed
   (`set_file`, `close`): it returns only when no block is being decoded, which is what makes closing safe. The activity is
-  touched by a move, a click, the cursor, a render and a drawn curve (not by a y-zoom, a resize or hovering); anything new
-  that reacts to the user should `touch()` it, or the background will not know to wait. The status bar
+  touched by a move, a click, the cursor, a change of width, a render and a drawn curve (not by hovering, nor by a y-zoom that
+  leaves the axis as wide as it was); anything new that reacts to the user should `touch()` it, or the background will not
+  know to wait. The status bar
   label (`MainWindow.warm_label`) is always shown and has a fixed minimum width: showing it the first time laid the
   status bar out again and cost 70 to 110 ms in the offscreen run.
 
@@ -149,7 +152,8 @@ x-linked channel stacks, worker threads); the project rules stay in the repo-roo
 - **Two fingers on a trackpad are not a wheel** (`ChannelPlotWidget._swipe`, `tests/ui/test_gestures.py`): events with a scroll
   phase move the picture as far as the fingers went; the first `LOCK_PT` points settle whether the swipe is a pan or a zoom and
   it stays that, momentum included; a zoom ends when the fingers lift. Events without a phase are a wheel mouse
-  (`_wheel_step`). A pinch (`viewportEvent`) zooms around the fingers. Over the y-axis they all zoom that axis.
+  (`_wheel_step`), and so is a touchpad on Windows or X11. A pinch (`viewportEvent`) zooms around the fingers. Over the y-axis
+  what would zoom the time zooms that axis; a pan is a pan there too.
 - **x limits go on EVERY view** (`ChannelStack._apply_limits`: each plot and the strip, with
   `maxXRange`), not on the master alone: a drag on a plot without limits left that plot's
   range out of step with the rest (measured (50,65) against (30,45)). `set_range` also
