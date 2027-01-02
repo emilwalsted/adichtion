@@ -9,6 +9,14 @@ from PySide6.QtCore import QLineF
 from PySide6.QtWidgets import QGraphicsItem
 from shiboken6 import wrapInstance
 
+
+def draw_lines(p, lines: np.ndarray) -> None:
+    """Draw a line per row of ``lines`` (n rows of x0, y0, x1, y1, float64, one after the other in memory), handed to Qt as the
+    array of ``QLineF`` they are: a list of them would take longer to make than to draw."""
+    if len(lines):
+        p.drawLines(wrapInstance(lines.ctypes.data, QLineF), len(lines))
+
+
 _FAR = 30000.0                  # rows further off than this are cut: nothing is seen of them, and the rasteriser's numbers stay small
 
 
@@ -20,7 +28,7 @@ class StrokeCurve(pg.PlotCurveItem):
 
     _column = 0.0
     _joined = None
-    _strokes: Optional[np.ndarray] = None           # a row per stroke, laid out as an array of QLineF: x, y, x, y
+    _strokes: Optional[np.ndarray] = None           # a row per stroke, for draw_lines
     _rows: Optional[tuple[float, float]] = None     # the y scale and offset they were made for
 
     def __init__(self, *args, **kw):
@@ -54,10 +62,9 @@ class StrokeCurve(pg.PlotCurveItem):
         aside = (at - np.floor(at + 1e-3) - 0.5) / t.m11()
         part, strokes = opt.exposedRect, self._strokes
         first, last = strokes[:, 0].searchsorted((part.left() - 2.0 * self._column, part.right() + 2.0 * self._column))
-        if last > first:
-            p.translate(-aside, 0.0)
-            p.drawLines(wrapInstance(strokes.ctypes.data + int(first) * strokes.strides[0], QLineF), int(last - first))
-            p.translate(aside, 0.0)
+        p.translate(-aside, 0.0)
+        draw_lines(p, strokes[first:last])
+        p.translate(aside, 0.0)
 
     def _make_strokes(self, scale: float, offset: float) -> np.ndarray:
         ok = np.isfinite(self.yData)

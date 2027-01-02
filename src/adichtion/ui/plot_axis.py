@@ -5,14 +5,14 @@ prints its labels through one another.  ``tickSpacing`` walks the chosen spacing
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-import pyqtgraph.Qt.internals                   # noqa: F401 - PrimitiveArray: lines handed to Qt as one array
-from PySide6.QtCore import QLineF
 from PySide6.QtGui import QColor, QFontMetrics, QPen
 
 from .. import perf
+from .stroke_curve import draw_lines
 
 
 def next_nice(v: float) -> float:
@@ -47,19 +47,20 @@ class TimedAxisMixin:
         move).  That is only worth doing when the scale or the prefix it finds is another one."""
         before = (self.autoSIPrefixScale, self.labelUnitPrefix)
         now = self._si_prefix()
-        if now == before and now == getattr(self, "_prefix_shown", None):
+        if now is not None and now == before and now == getattr(self, "_prefix_shown", None):
             self.picture = None
             self.update()
             return
         super().updateAutoSIPrefix()
         self._prefix_shown = (self.autoSIPrefixScale, self.labelUnitPrefix)
 
-    def _si_prefix(self) -> tuple[float, str]:
-        """The scale and prefix ``AxisItem.updateAutoSIPrefix`` would set (None, ... when that cannot be said)."""
+    def _si_prefix(self) -> Optional[tuple[float, str]]:
+        """The scale and prefix ``AxisItem.updateAutoSIPrefix`` would set, or None when that cannot be said: on a logarithmic
+        axis (there is none here), or with a pyqtgraph older than 0.14, which has other rules."""
+        if self.logMode or not hasattr(self, "getSIPrefixEnableRanges"):
+            return None
         if not self.label.isVisible():
             return 1.0, ""
-        if self.logMode:
-            return 0.0, ""                      # (not used here; anything but the present value)
         top = max(abs(self.range[0]), abs(self.range[1])) * self.scale
         if any(lo <= top <= hi for lo, hi in self.getSIPrefixEnableRanges()):
             return pg.functions.siScale(top, power=self.unitPower)
@@ -97,13 +98,11 @@ class TimedAxis(TimedAxisMixin, pg.AxisItem):
         p.drawLine(own.topLeft() + pg.Point(-1.0, 1.0), own.topRight() + pg.Point(1.0, 1.0))
         for pen, x in self._grid_lines(own.width()):
             if len(x):
-                lines = pg.Qt.internals.PrimitiveArray(QLineF, 4)
-                lines.resize(len(x))
-                ends = lines.ndarray()
-                ends[:, 0] = ends[:, 2] = x
-                ends[:, 1], ends[:, 3] = plot.top(), own.top()
+                lines = np.empty((len(x), 4))
+                lines[:, 0] = lines[:, 2] = x
+                lines[:, 1], lines[:, 3] = plot.top(), own.top()
                 p.setPen(pen)
-                p.drawLines(*lines.drawargs())
+                draw_lines(p, lines)
         p.restore()
 
     def _grid_lines(self, width: float) -> list:

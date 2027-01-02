@@ -4,10 +4,11 @@
   give a channel more height), a ``MarkerStrip`` above them with the block labels
   and comment flags;
 * the trace shows in every column of device pixels what the line through the samples covers
-  there (``columns.py``, ``StrokeCurve``), or is that line when zoomed in far enough; the first
-  picture after a pan/zoom comes from the file's block index at once, the decoded one follows from the worker thread; a decoded
-  curve stays on screen for as long as it reaches into the view, and only the strip it
-  does not reach is drawn from the index (or from the summaries decoding left behind);
+  there (``columns.py``, ``StrokeCurve``), or is that line when zoomed in far enough;
+* a recording there is memory for is loaded when it is opened (``warmup.py``), and the curves of a move are made from it
+  in the same picture.  What is not in memory is decoded on a worker thread: until the curve is there, the one on
+  screen stays for as long as it reaches into the view, and the strip it does not reach is drawn from the file's block
+  index (or from the summaries decoding left behind);
 * click = cursor on every channel (the overlay of each channel shows its value),
   Shift+click or a drag = interval; scroll = x zoom, Alt+drag (or the middle button, or
   a sideways swipe) = pan; the wheel over a y-axis (or the small buttons in a channel's
