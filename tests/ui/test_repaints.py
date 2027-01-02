@@ -6,7 +6,14 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject
 
 from adichtion.ui import channel_stack
-from helpers import no_room, pump, wait_until
+from adichtion.ui.main_window import MainWindow
+from helpers import at_rest, no_room, pump, wait_until
+
+
+@pytest.fixture
+def no_search(monkeypatch):
+    """Nobody looks for the definitions of the calculated channels: one that arrives is a new label, and a paint of its own."""
+    monkeypatch.setattr(MainWindow, "_start_inference", lambda self: None)
 
 
 class _PaintCounter(QObject):
@@ -34,11 +41,12 @@ def _settled(qapp, st, t0, t1):
     st.set_range(t0, t1)
     assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(t0, t1, st.column_s()) for c in st.visible_channels),
                       timeout=20)
-    pump(qapp, 0.3)
+    assert at_rest(qapp, st)
+    pump(qapp, 0.1)
 
 
 @pytest.mark.parametrize("room", [True, False])
-def test_a_pan_inside_the_decoded_margin_paints_each_plot_once(qapp, window, synthetic, room):
+def test_a_pan_inside_the_decoded_margin_paints_each_plot_once(no_search, qapp, window, synthetic, room):
     if not room:
         no_room(window)
     window.open_file_sync(synthetic["path"])
@@ -183,15 +191,16 @@ class _Paints:
 
 
 @pytest.fixture
-def counted(monkeypatch):
+def counted(no_search, monkeypatch):
     return _Paints(None, monkeypatch)               # (before the window is made: Qt looks a method up once per object)
 
 
 def _wheel(view, dx):
+    """A point of a swipe, ``dx`` in the units of a wheel (two per point of the screen)."""
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
     at = QPointF(view.width() / 2, view.height() / 2)
-    QCoreApplication.postEvent(view.viewport(), QWheelEvent(at, QPointF(view.viewport().mapToGlobal(at.toPoint())), QPoint(), QPoint(dx, 0),
+    QCoreApplication.postEvent(view.viewport(), QWheelEvent(at, QPointF(view.viewport().mapToGlobal(at.toPoint())), QPoint(dx // 2, 0), QPoint(dx, 0),
                                                             Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False))
 
 
@@ -207,7 +216,7 @@ def test_a_burst_of_queued_moves_is_drawn_and_never_leaves_the_plots_held(counte
     pump(qapp, 0.05)
     assert st.view_range()[0] > x0
     assert {k for k, _ in counted.seen} == set(st.visible_channels)
-    assert st.updatesEnabled() and window.readout.updatesEnabled() and not st.one_paint._held
+    assert at_rest(qapp, st) and st.updatesEnabled() and window.readout.updatesEnabled()
     # a hand faster than the drawing: every move finds the next one waiting already, and the plots are drawn all the same
     counted.seen.clear()
     left = [40]
@@ -269,12 +278,11 @@ def test_updates_are_released_when_the_window_is_hidden_or_the_file_goes_mid_mov
     st.set_range(11.0, 13.0)
     window.open_file_sync(synthetic["path"])
     assert wait_until(qapp, lambda: st.updatesEnabled() and window.readout.updatesEnabled(), timeout=5)
-    pump(qapp, 0.3)                                 # (the pass that follows a move may hold them once more)
+    assert at_rest(qapp, st)                        # (the pass that follows a move may hold them once more)
     st.set_range(11.0, 13.0)
     st.one_paint.release()                          # at once, and the events still to come do no harm
     assert st.updatesEnabled()
-    pump(qapp, 0.3)
-    assert st.updatesEnabled() and not st.one_paint._held
+    assert at_rest(qapp, st) and st.updatesEnabled()
 
 
 @pytest.mark.parametrize("room", [True, False])
@@ -414,9 +422,8 @@ def _pixels(image):
     return np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.width(), 4)[:, :, :3].astype(int).copy()
 
 
-def test_what_is_painted_anew_fits_the_rest(qapp, window, synthetic, monkeypatch):
+def test_what_is_painted_anew_fits_the_rest(no_search, qapp, window, synthetic):
     """A cursor that moves, an interval that grows, a pan and a zoom of y leave the same pixels as a window painted from scratch."""
-    monkeypatch.setattr(window.infer_runner, "submit", lambda *a, **kw: 0)          # (a definition that arrives is a new label)
     window.open_file_sync(synthetic["path"])
     st = window.stack
     _settled(qapp, st, 10.0, 20.0)

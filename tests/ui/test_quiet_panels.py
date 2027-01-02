@@ -3,6 +3,7 @@ import pytest
 from PySide6.QtCore import QEvent, QObject
 from PySide6.QtWidgets import QLabel, QWidget
 
+from adichtion.ui import data_panel
 from adichtion.ui.quiet_label import QuietLabel
 from helpers import pump, wait_until
 
@@ -63,16 +64,17 @@ def _widths(panel):
     return [panel.table.columnWidth(c) for c in range(panel.table.columnCount())]
 
 
-def _fits(panel):
+def _fits(panel, columns=None):
     fm = panel.table.fontMetrics()
-    return all(w >= max(fm.horizontalAdvance(r[c]) for r in _cells(panel)) + 6 for c, w in enumerate(_widths(panel)))
+    return all(w >= max(fm.horizontalAdvance(r[c]) for r in _cells(panel)) + 6 for c, w in enumerate(_widths(panel)[:columns]))
 
 
-def test_every_number_fits_its_column(qapp, window, synthetic):
+def test_every_number_fits_its_column(qapp, window, synthetic, monkeypatch):
     """With room for the longest number there is, and no more than the numbers shown need where there is little room."""
+    monkeypatch.setattr(data_panel, "WIDEST_NUMBER", 2 * data_panel.WIDEST_NUMBER)       # longer than those here in any font
     window.open_file_sync(synthetic["path"])
     panel, st, table = window.data, window.stack, window.data.table
-    longest = table.fontMetrics().horizontalAdvance("-8.8888e-08") + 6
+    longest = table.fontMetrics().horizontalAdvance(data_panel.WIDEST_NUMBER)
 
     def interval():
         st.set_selection(12.0, 14.0)
@@ -81,7 +83,7 @@ def test_every_number_fits_its_column(qapp, window, synthetic):
         assert _fits(panel)
         return _widths(panel)
 
-    table.setFixedWidth(900)
+    table.setFixedWidth(6 * longest)
     st.set_cursor(12.0)
     pump(qapp, 0.1)
     assert _fits(panel) and table.columnWidth(1) >= longest
@@ -91,11 +93,12 @@ def test_every_number_fits_its_column(qapp, window, synthetic):
     table.setFixedWidth(sum(panel._needs) + 2 * table.frameWidth() + 9)         # beside a video, in a window that is not large
     pump(qapp, 0.1)
     small = _widths(panel)
-    assert _fits(panel) and max(small[1:4]) < min(roomy[1:4]) and small[0] == roomy[0]
+    assert _fits(panel) and max(small[1:4]) < longest and small[0] == roomy[0]
     assert sum(small[:4]) + units <= table.viewport().width()                   # the units are in sight
-    panel.set_stats(panel._rows[1], {"min": -1.2345e-08, "max": 1.0, "mean": 0.5})
+    panel.set_stats(panel._rows[1], {"min": -1.2345e-100, "max": 1.0, "mean": 0.5})
     wide = _widths(panel)
-    assert wide[1] >= longest and wide[1] > small[1] and _fits(panel)           # a longer number gets the room it needs
+    assert small[1] < wide[1] < longest and _fits(panel, 4)                     # a longer number gets the room it needs, if
+                                                                                # need be from the units
     panel.set_stats(panel._rows[1], {"min": 1.0, "max": 1.0, "mean": 0.5})
     assert _widths(panel) == wide                                               # and a shorter one does not take it away
     st.set_cursor(12.0)
@@ -130,13 +133,15 @@ def test_a_quiet_label_asks_for_room_when_it_needs_more_and_only_then(qapp, host
     pump(qapp, 0.05)
     assert watch.n == 0 and (one.text(), wrapped.text()) == ("12.6 s", "other")
     h = wrapped.height()
-    wrapped.setText("a text of so many words that it takes three lines or more in a label as narrow as this one is here")
     one.setText("Selection 1234.567 → 2345.678 s (1111.111 s)")
     pump(qapp, 0.05)
-    assert watch.n >= 1 and wrapped.height() >= 2.5 * h
-    assert one.sizeHint().width() >= one.fontMetrics().horizontalAdvance(one.text())
+    assert watch.n >= 1 and one.width() >= one.fontMetrics().horizontalAdvance(one.text())
+    watch.n = 0
+    wrapped.setText("words " * (3 * wrapped.width() // wrapped.fontMetrics().horizontalAdvance("words ")))      # for three lines
+    pump(qapp, 0.05)
     tall = wrapped.height()
-    w.resize(600, 200)                                          # wider: fewer lines
+    assert watch.n >= 1 and tall >= 2.5 * h
+    w.resize(2 * w.width(), 200)                                # wider: fewer lines
     pump(qapp, 0.1)
     assert wrapped.height() < tall
 

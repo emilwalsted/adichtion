@@ -263,16 +263,12 @@ def test_an_interaction_pauses_a_running_sweep_at_once(f, monkeypatch):
 
 def test_stale_stops_the_job_quickly(f):
     w = warmer(f)
-    stop = threading.Event()
-    t = threading.Thread(target=lambda: w.run(stop.is_set), daemon=True)
+    t = threading.Thread(target=lambda: w.run(lambda: w.decoded >= 2), daemon=True)
     t.start()
-    end = time.monotonic() + 5
-    while w.decoded < 2 and time.monotonic() < end:
-        time.sleep(0.002)
-    stop.set()
-    t.join(2)
-    assert not t.is_alive()
-    assert w.decoded < 3 * N_BLOCKS
+    t.join(10)
+    stopped = not t.is_alive()
+    w.cancel()
+    assert stopped and w.decoded == 2
 
 
 def test_cancel_returns_after_the_block_in_flight_and_nothing_follows(f, monkeypatch):

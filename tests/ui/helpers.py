@@ -26,6 +26,21 @@ def loaded(stack) -> bool:
             and not any(p.from_block_index and lod.at_hand(stack.file, stack.timeline, p.index, grid) for p in stack.plots))
 
 
+def at_rest(app, stack, timeout: float = 20.0) -> bool:
+    """Run the event loop until the view has nothing left to do: no pass is due, the worker is through with what it was asked
+    for, the axes have found their width and the picture is drawn.  One of these leads to the next, so it has to have been so
+    for a moment."""
+    calm = [0]
+
+    def still() -> bool:
+        busy = (stack._timer.isActive() or stack._axis_timer.isActive() or stack._held or stack._render_live is not None
+                or stack.one_paint._held)
+        calm[0] = 0 if busy else calm[0] + 1
+        return calm[0] >= 5
+
+    return wait_until(app, still, timeout)
+
+
 def wait_until(app, cond, timeout: float = 10.0) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:

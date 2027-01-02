@@ -6,7 +6,7 @@ from PySide6.QtGui import QImage
 
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
-from helpers import pump, wait_until
+from helpers import at_rest, pump, wait_until
 
 RATE = 1000
 
@@ -36,8 +36,7 @@ def _open(qapp, window, path, t0, t1):
     for item in (p.zero, p.markers, p.cursor):
         item.setVisible(False)
     st.set_range(t0, t1)
-    assert wait_until(qapp, lambda: p.detail_covers(t0, t1, st.column_s()) and not st._timer.isActive(), timeout=20)
-    pump(qapp, 0.2)
+    assert at_rest(qapp, st) and p.detail_covers(t0, t1, st.column_s())
     return st, p
 
 
@@ -158,5 +157,5 @@ def test_the_curves_follow_the_pixels_of_the_screen(qapp, window, two_blocks):
         plot.widget.devicePixelRatioF = lambda: 2.0
     assert st.column_s() == pytest.approx(w / 2) and not p.detail_covers(10.0, 30.0, st.column_s())
     QCoreApplication.sendEvent(st, QEvent(QEvent.DevicePixelRatioChange))
-    assert wait_until(qapp, lambda: p.detail_covers(10.0, 30.0, st.column_s()) and not st._timer.isActive(), timeout=20)
+    assert at_rest(qapp, st) and p.detail_covers(10.0, 30.0, st.column_s())
     assert p._column_s == pytest.approx(w / 2) and len(p._curve_x) == pytest.approx(2 * n, rel=0.01)

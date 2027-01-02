@@ -359,13 +359,13 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
         wins = [w for w in tops if w.__class__.__name__ == "MainWindow"]
         if wins:
             seen.setdefault("first_window_ms", int((time.monotonic() - t0) * 1000))
-        if (not wins or wins[0].file is None) and time.monotonic() - t0 < 15:      # the file opens on a worker thread
+        if (not wins or wins[0].file is None) and time.monotonic() - t0 < 90:      # the file opens on a worker thread
             QTimer.singleShot(50, poll)
             return
         seen["n"] = len(wins)
         seen["file"] = os.path.basename(wins[0].file.path) if wins and wins[0].file else None
         seen["revealed_ms"] = int((time.monotonic() - t0) * 1000)
-        # what the window was doing, for the failure message (this test has timed out on the Windows runners)
+        # what the window was doing, for the failure message (with 15 s this test timed out on slow computers)
         seen["state"] = {"first_window_ms": seen.get("first_window_ms"),
                          "status": wins[0].statusBar().currentMessage() if wins else None,
                          "open_job": wins[0]._open_job if wins else None,

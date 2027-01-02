@@ -16,7 +16,7 @@ from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui import channel_stack, lod
 from adichtion.ui.timeline import Timeline
 from helpers import loaded as is_loaded
-from helpers import pump, wait_until
+from helpers import at_rest, pump, wait_until
 
 RATE = 1000
 BLOCKS = (20, 3)                                    # two records, of 320 s and 48 s
@@ -60,7 +60,7 @@ def _open(qapp, window, path, plan=Plan.EVERYTHING, loaded=True):
         assert wait_until(qapp, lambda: is_loaded(st), timeout=30)
         assert st.file.plan is plan
         st.warmer.prefetch_idle_s = 1e9
-        pump(qapp, 0.1)
+        assert at_rest(qapp, st)
     return st, memory
 
 
@@ -147,7 +147,7 @@ def test_every_picture_shows_the_samples_of_its_view(qapp, window, doc, monkeypa
             x, y, level, column_s = _decoded_afresh(doc, st, c)
             assert (p.level, p._column_s) == (level, column_s)
             assert np.array_equal(p._curve_x, x, equal_nan=True) and np.array_equal(p._curve_y, y, equal_nan=True)
-    pump(qapp, 0.3)                                 # the pass that follows the last move finds nothing to do
+    assert at_rest(qapp, st)                        # the pass that follows the last move finds nothing to do
     assert not jobs.asked and not jobs.quick and st.file.cache_stats() == decoded
 
 
@@ -156,7 +156,7 @@ def test_a_picture_has_only_so_much_time_for_curves_that_can_wait(qapp, window, 
     for name in ("CURVES_ZOOM_MS", "CURVES_PAN_MS"):
         monkeypatch.setattr(channel_stack, name, -1.0)          # no time at all
     st.set_range(100.0, 120.0)
-    pump(qapp, 0.2)
+    assert at_rest(qapp, st)
 
     def sharp():
         return [c for c in st.visible_channels if st.plots[c].detail_covers(*st.view_range(), st.column_s())]
@@ -167,14 +167,13 @@ def test_a_picture_has_only_so_much_time_for_curves_that_can_wait(qapp, window, 
     st.set_range(304.0, 316.0)                      # a zoom: the curves on screen are a little soft, and stay
     _one_picture(st)
     assert sharp() == []
-    pump(qapp, 0.3)                                 # at rest there is time for all of them
-    assert sharp() == [0, 1, 2]
+    assert at_rest(qapp, st) and sharp() == [0, 1, 2]           # at rest there is time for all of them
 
 
 def test_the_channels_take_turns(qapp, window, doc, monkeypatch):
     st, _ = _open(qapp, window, doc)
     st.set_range(100.0, 120.0)
-    pump(qapp, 0.2)
+    assert at_rest(qapp, st)
     made = []
     real = lod.detail_for_range
     monkeypatch.setattr(lod, "detail_for_range", lambda f, tl, c, *a, **kw: made.append(c) or real(f, tl, c, *a, **kw))
@@ -192,7 +191,7 @@ def test_the_channels_take_turns(qapp, window, doc, monkeypatch):
 def test_a_pan_has_its_curves_made_ahead_a_few_at_a_time(qapp, window, doc, monkeypatch):
     st, _ = _open(qapp, window, doc)
     st.set_range(100.0, 120.0)
-    assert wait_until(qapp, lambda: not st._timer.isActive())       # at rest: the curves have their margins
+    assert at_rest(qapp, st)                        # the curves have their margins
     monkeypatch.setattr(channel_stack, "CURVES_PAN_MS", 5.0)        # time for one of them
     _slow(st)
 
@@ -223,7 +222,7 @@ def test_what_is_loaded_first_is_shown_from_memory_first(qapp, window, doc, monk
     st, _ = _open(qapp, window, doc, loaded=False)
     st.warmer.cancel()
     f = st.file
-    pump(qapp, 0.3)
+    assert at_rest(qapp, st)
     f.keep(Plan.ON_DEMAND)                          # (whatever was loaded before the cancel)
     f.keep(Plan.EVERYTHING)
     for c in range(3):
@@ -232,12 +231,11 @@ def test_what_is_loaded_first_is_shown_from_memory_first(qapp, window, doc, monk
     jobs = _Jobs(st, monkeypatch)
     st.set_range(30.0, 50.0)
     _one_picture(st)
-    pump(qapp, 0.2)
+    assert at_rest(qapp, st)
     st.set_range(70.0, 94.0)                        # the margin reaches past what is there: the view alone
     _one_picture(st)
     assert all(st.plots[c]._detail_cover == pytest.approx((70.0, 94.0)) for c in range(3)) and not jobs.asked and not jobs.quick
-    pump(qapp, 0.2)
-    assert not jobs.asked and not jobs.quick
+    assert at_rest(qapp, st) and not jobs.asked and not jobs.quick
     st._coarse_ms, st._coarse_end = 0.0, 0.0
     st.set_range(200.0, 220.0)                      # not loaded: the quick picture, and the worker
     _one_picture(st)
@@ -255,8 +253,7 @@ def test_with_room_for_the_overviews_alone_the_wide_views_are_made_at_once(qapp,
         st.set_range(t0, t1)
         _one_picture(st)
         assert all(st.plots[c].detail_covers(t0, t1, st.column_s()) and st.plots[c]._column_s for c in range(3))
-    pump(qapp, 0.3)
-    assert not jobs.asked and not jobs.quick
+    assert at_rest(qapp, st) and not jobs.asked and not jobs.quick
     st.set_range(100.0, 110.0)                      # a close one: the samples have to be decoded
     assert wait_until(qapp, lambda: all(st.plots[c].detail_covers(100.0, 110.0, st.column_s()) for c in range(3)), timeout=20)
     assert jobs.asked and st.file.plan is Plan.OVERVIEWS
@@ -269,11 +266,11 @@ def test_the_button_a_fits_the_curve_of_the_present_view(qapp, window, doc):
     fitted = []
     for wait in (True, False):
         st.set_range(100.0, 101.0)
-        pump(qapp, 0.2)
+        assert at_rest(qapp, st)
         p.btn_y_auto.click()
         st.zoom_reset()
         if wait:
-            pump(qapp, 0.2)
+            assert at_rest(qapp, st)
         p.btn_y_auto.click()
         fitted.append(tuple(p.vb.viewRange()[1]))
     lo, hi = p.visible_y_range()
@@ -287,13 +284,15 @@ def test_curves_from_the_block_index_are_made_again_when_it_is_loaded(qapp, wind
     monkeypatch.setattr(channel_stack.Warmer, "run", lambda self, stale, report: None)      # (the test decodes the blocks)
     st, _ = _open(qapp, window, doc, loaded=False)
     f = st.file
-    assert wait_until(qapp, lambda: not st._timer.isActive() and all(p.from_block_index for p in st.plots), timeout=20)
+    assert at_rest(qapp, st) and all(p.from_block_index for p in st.plots)
+    submit = st.runner.submit
+    monkeypatch.setattr(st.runner, "submit", lambda kind, job: submit(kind, lambda stale, report: None))    # (nor does the worker)
     f.keep(Plan.EVERYTHING)
     marked, asked = [], []
     real, schedule = channel_stack.ChannelPlot.mark_outdated, st._schedule_render
     monkeypatch.setattr(channel_stack.ChannelPlot, "mark_outdated", lambda p: marked.append(p.index) or real(p))
     st.set_visible_channels([0, 1])
-    assert wait_until(qapp, lambda: not st._timer.isActive(), timeout=20)
+    assert at_rest(qapp, st)
     monkeypatch.setattr(st, "_schedule_render", lambda: asked.append(1) or schedule())
     for c in range(3):
         for r, blocks in enumerate(BLOCKS):
@@ -303,7 +302,7 @@ def test_curves_from_the_block_index_are_made_again_when_it_is_loaded(qapp, wind
             st._on_warm_progress(st._warm_job, "warm", (f.kept_blocks(), sum(BLOCKS) * 3))
         assert marked == list(range(c + 1)) and len(asked) == c + 1         # each once, and no pass for nothing
     st.set_visible_channels(range(3))
-    assert wait_until(qapp, lambda: not st._timer.isActive() and all(p._column_s for p in st.plots), timeout=20)
+    assert at_rest(qapp, st) and all(p._column_s for p in st.plots)
     monkeypatch.setattr(lod, "STROKE_RECORDS", 200)
     for c in range(3):
         x, y, *_ = _decoded_afresh(doc, st, c)
@@ -315,7 +314,7 @@ def test_memory_running_short_gives_the_samples_back_and_the_view_goes_on(qapp, 
     monkeypatch.setattr(warmup, "MEMORY_LOOK_S", 0.05)
     st, memory = _open(qapp, window, doc)
     st.set_range(100.0, 120.0)
-    _one_picture(st)
+    assert at_rest(qapp, st)                        # the curves have their margins
     shown = [(st.plots[c]._curve_x, st.plots[c]._curve_y) for c in range(3)]
     memory.free = 1 << 20
     assert wait_until(qapp, lambda: st.file.plan is Plan.ON_DEMAND, timeout=10)         # the samples first, then the fine summaries
