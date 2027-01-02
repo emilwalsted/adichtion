@@ -1,6 +1,9 @@
 """The viewer on the synthetic documents (headless Qt)."""
 import os
+import threading
 import time
+from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -449,3 +452,39 @@ def test_mark_interval_selects_it_and_shows_all_of_it(qapp, window, synthetic):
     # a block's own interval is labelled with that block only, not with the one that starts where it ends
     window.info._mark_interval("block", 0)
     assert "Block 1" in window.data.where.text() and "Blocks" not in window.data.where.text()
+
+
+def test_the_definitions_are_worked_out_when_the_user_is_quiet(monkeypatch):
+    """Seconds of work that nobody waits for: it stands still while the view moves, and ends when another file is opened."""
+    from adichtion import infer
+    from adichtion.ui.main_window import _infer_job
+    busy, closed, steps, reports = threading.Event(), threading.Event(), [], []
+    busy.set()
+
+    def infer_channel(rec, c, length, between):
+        for i in range(3):
+            between()
+            steps.append((c, i))
+            if c == 7 and i == 1:
+                closed.set()
+        return []
+    monkeypatch.setattr(infer, "infer_channel", infer_channel)
+    job = partial(_infer_job, None, [4, 7, 8], SimpleNamespace(quiet_for=lambda s: not busy.is_set()), closed.is_set, reports.append)
+    done = []
+    t = threading.Thread(target=lambda: done.append(job()))
+    t.start()
+    time.sleep(0.15)
+    assert steps == [] and t.is_alive()
+    busy.clear()
+    t.join(10)
+    assert steps == [(4, 0), (4, 1), (4, 2), (7, 0), (7, 1)] and done == [None]
+    assert [c for c, _ in reports] == [4]
+    closed.clear()
+    steps.clear()
+    busy.set()                                      # a job that is waiting ends as well
+    t = threading.Thread(target=lambda: done.append(job()))
+    t.start()
+    time.sleep(0.05)
+    closed.set()
+    t.join(10)
+    assert not t.is_alive() and steps == [] and done == [None, None]

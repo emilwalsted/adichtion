@@ -191,7 +191,7 @@ def test_the_channels_take_turns(qapp, window, doc, monkeypatch):
 def test_a_pan_has_its_curves_made_ahead_a_few_at_a_time(qapp, window, doc, monkeypatch):
     st, _ = _open(qapp, window, doc)
     st.set_range(100.0, 120.0)
-    pump(qapp, 0.2)
+    assert wait_until(qapp, lambda: not st._timer.isActive())       # at rest: the curves have their margins
     monkeypatch.setattr(channel_stack, "CURVES_PAN_MS", 5.0)        # time for one of them
     _slow(st)
 

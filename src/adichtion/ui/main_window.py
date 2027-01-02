@@ -26,6 +26,7 @@ from .quiet_label import QuietLabel
 from .startup_dialog import StartupDialog
 from .timeline import Timeline
 from .video_panel import VideoPanel
+from .warmup import IDLE_S, POLL_S
 from .workers import JobRunner
 
 # LabChart for Mac documents have no extension: "All files" is how they are picked
@@ -499,7 +500,7 @@ class MainWindow(QMainWindow):
         if not targets or not f.records:
             return
         rec = max(f.records, key=lambda r: r.ticks)
-        self._infer_job = self.infer_runner.submit("infer", partial(_infer_job, rec, targets))
+        self._infer_job = self.infer_runner.submit("infer", partial(_infer_job, rec, targets, self.stack.activity))
 
     def set_definition(self, channel: int, text: Optional[str]) -> None:
         if text:
@@ -847,13 +848,26 @@ def _stats_job(f, tl, t0, t1, stale, report):
     return f.n_channels
 
 
-def _infer_job(rec, targets, stale, report):
+class _Superseded(Exception):
+    """Ends a job in the middle of its work: another file has been opened, or the window is closing."""
+
+
+def _infer_job(rec, targets, activity, stale, report):
+    """The definitions of the calculated channels, one after the other.  Seconds of work that nobody waits for, so it
+    stands still while the user moves about in the recording: the curves need the interpreter and the memory it uses."""
     from ..infer import infer_channel
-    for c in targets:
+
+    def between() -> None:
+        while not stale() and not activity.quiet_for(IDLE_S):
+            time.sleep(POLL_S)
         if stale():
-            return None
+            raise _Superseded
+
+    for c in targets:
         try:
-            hyps = infer_channel(rec, c, length=200_000)
+            hyps = infer_channel(rec, c, length=200_000, between=between)
+        except _Superseded:
+            return None
         except Exception as exc:                    # noqa: BLE001 - one channel must not stop the rest
             report((c, f"inference failed: {exc}"))
             continue

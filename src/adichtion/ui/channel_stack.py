@@ -131,6 +131,7 @@ class ChannelViewBox(pg.ViewBox):
         self.setMouseMode(self.PanMode)
         self.drag_selects = True
         self._pan_rest = 0.0                    # the part of a pixel a pan has asked for and not been given yet
+        self.behind = False                     # the time range has been left for later (:meth:`linkedViewChanged`)
 
     def column_s(self) -> float:
         """Seconds per column of device pixels."""
@@ -154,8 +155,38 @@ class ChannelViewBox(pg.ViewBox):
         super().translateBy(t, x, y)
 
     def linkedViewChanged(self, view, axis):
-        with perf.quiet_span("vb.linked"):
+        """Another plot has moved.  The plots lie one below the other and are equally wide, so its time range is this
+        one's as it is; only while a layout is settling does pyqtgraph have to line the two up on screen.  A plot that is
+        scrolled out of sight stays behind until the view is at rest or the plot comes into sight (:meth:`catch_up`):
+        it would take as much of every picture as one that is seen.  The one the others are linked to always follows."""
+        if axis != self.XAxis or view is None or self.linksBlocked or view.width() != self.width():
             super().linkedViewChanged(view, axis)
+        elif self.linkedView(axis) is not None and not self.in_sight():
+            self.behind = True
+        else:
+            self._follow(view)
+
+    def _follow(self, view) -> None:
+        self.behind = False
+        with perf.quiet_span("vb.linked"):
+            view.blockLink(True)                # it is where this range comes from
+            try:
+                self.setXRange(*view.viewRange()[0], padding=0)
+            finally:
+                view.blockLink(False)
+
+    def catch_up(self) -> None:
+        """Take on the time range of the others, if that was put off."""
+        if self.behind:
+            view = self.linkedView(self.XAxis)
+            if view is not None:
+                self._follow(view)
+            self.behind = False
+
+    def in_sight(self) -> bool:
+        """Whether any of the plot is on screen (many channels scroll)."""
+        widget = self.getViewWidget()           # (its own region is empty: the viewport covers it)
+        return widget is not None and not widget.viewport().visibleRegion().isEmpty()
 
     def updateViewRange(self, *args, **kwargs):
         with perf.quiet_span("vb.update_range"):
@@ -298,6 +329,7 @@ class ChannelPlotWidget(pg.PlotWidget):
     SLOW_FRAME_MS = 40.0                        # frames (gaps) at least this long are printed, all are aggregated
 
     def paintEvent(self, ev):
+        self.getPlotItem().getViewBox().catch_up()      # whatever it was that brought the plot into sight
         if not perf.enabled():
             super().paintEvent(ev)
             return
@@ -1136,6 +1168,7 @@ class ChannelStack(QWidget):
 
     def set_visible_channels(self, channels, equalize: bool = True) -> None:
         wanted = [c for c in range(len(self.plots)) if c in set(channels)]
+        self._catch_up()                        # (one of them may become the one the others follow)
         for p in self.plots:
             if p.parent() is not None and p.index not in wanted:
                 p.setParent(None)
@@ -1273,8 +1306,13 @@ class ChannelStack(QWidget):
         want = m.vb.viewRange()[0]
         for c in self._visible:
             vb = self.plots[c].vb
-            if vb is not m.vb and max(abs(a - b) for a, b in zip(vb.viewRange()[0], want)) > 1e-9:
+            if vb is not m.vb and not vb.behind and max(abs(a - b) for a, b in zip(vb.viewRange()[0], want)) > 1e-9:
                 vb.setXRange(*want, padding=0)
+
+    def _catch_up(self) -> None:
+        """Bring the plots that did not follow the view, because they are out of sight, to where it is."""
+        for c in self._visible:
+            self.plots[c].vb.catch_up()
 
     def zoom_reset(self) -> None:
         if self.timeline is not None:
@@ -1314,6 +1352,7 @@ class ChannelStack(QWidget):
 
     def zoom_to_fit(self) -> None:
         """Fit every shown channel's y-axis to the data in the visible x-range (once)."""
+        self._complete()
         for c in self._visible:
             self.plots[c].auto_y()
 
@@ -1581,20 +1620,27 @@ class ChannelStack(QWidget):
         """Make the curves the view lacks for the channels whose samples (or, for a wide view, summaries) are in memory.
         It takes a fraction of a millisecond each, so it is done for every picture, and the view shows the samples
         themselves however it is moved.  A curve that leaves a part of the view bare is made at once.  One that was made for
-        another zoom, or is soon at its end, waits for the next picture when this one's time is up; they take turns."""
+        another zoom, or is soon at its end, waits for the next picture when this one's time is up; they take turns.
+        While the zoom changes, a curve is good for one picture and is made for the view alone; the pass at rest gives it
+        its margins, and the plots that are scrolled out of sight their curves."""
         f, tl, n = self.file, self.timeline, len(self._visible)
         if f is None or tl is None or not n:
             return
         x0, x1 = self.view_range()
         grid, span, way = self._grid(), x1 - x0, 0 if settled else self._pan_dir
-        margin = {way: CURVES_LEAD, -way: RENDER_MARGIN} if way else {1: RENDER_MARGIN, -1: RENDER_MARGIN}
-        reach = max(0.0, x0 - span * margin[-1]), min(tl.duration_s, x1 + span * margin[1])
-        wanted = max(0.0, x0 - span * CURVES_AHEAD * (way < 0)), min(tl.duration_s, x1 + span * CURVES_AHEAD * (way > 0))
+        # how far beyond the view, before it and after it, a new curve reaches, and how near to its end one is made anew
+        if way:
+            lead, ends = {way: CURVES_LEAD, -way: RENDER_MARGIN}, {way: CURVES_AHEAD, -way: 0.0}
+        else:
+            lead = dict.fromkeys((-1, 1), RENDER_MARGIN if settled else 0.0)
+            ends = dict.fromkeys((-1, 1), 0.5 * RENDER_MARGIN if settled else 0.0)
+        reach = max(0.0, x0 - span * lead[-1]), min(tl.duration_s, x1 + span * lead[1])
+        wanted = max(0.0, x0 - span * ends[-1]), min(tl.duration_s, x1 + span * ends[1])
         bare, blurred, ending = [], [], []
         for i in range(n):
             place = (self._turn + i) % n
             p = self.plots[self._visible[place]]
-            if p.detail_covers(*wanted, grid.column_s):
+            if p.detail_covers(*wanted, grid.column_s) or (not settled and not p.vb.in_sight()):
                 continue
             if p.detail_covers(x0, x1, grid.column_s):
                 ending.append(place)
@@ -1610,6 +1656,13 @@ class ChannelStack(QWidget):
                 if self._curve_from_memory(place, *reach, grid) or (places is not ending and self._curve_from_memory(place, x0, x1, grid)):
                     self._turn = place + 1
 
+    def _complete(self) -> list[int]:
+        """Every shown plot, in sight or not, at the view's range and with the picture that can be had of it at once.
+        Returns the channels whose decoded curve is still to come."""
+        self._catch_up()
+        self._curves_from_memory(settled=True)
+        return self._coarse_pass(settled=True)
+
     def _curve_from_memory(self, place: int, a: float, b: float, grid: PixelGrid) -> bool:
         c, part = self._visible[place], grid.over(a, b)
         if not lod.at_hand(self.file, self.timeline, c, part):
@@ -1620,11 +1673,11 @@ class ChannelStack(QWidget):
             self._show_result(Detail(c, a, b, x, y, level, 1.0 / grid.column_s, column_s, False), fit=False)
         return True
 
-    def _coarse_pass(self) -> list[int]:
+    def _coarse_pass(self, settled: bool = False) -> list[int]:
         """Draw the block-index envelope for every shown channel whose decoded curve does not cover the view and cannot be
-        made from memory, and return those channels (their decoded curve is still to come).  A channel already showing the coarse picture of
-        this very view is left alone, so the picture is set once and the plot repaints once, not again when the
-        debounced pass finds the same view."""
+        made from memory, and return those channels (their decoded curve is still to come); while the view moves only
+        those in sight.  A channel already showing the coarse picture of this very view is left alone, so the picture
+        is set once and the plot repaints once, not again when the debounced pass finds the same view."""
         if not self._visible:
             return []
         x0, x1 = self.view_range()
@@ -1636,7 +1689,8 @@ class ChannelStack(QWidget):
         with perf.span("render.coarse", buckets=grid.over(x0, x1).count) as sp:
             for c in self._visible:
                 p = self.plots[c]
-                if p.detail_covers(x0, x1, grid.column_s) or lod.at_hand(self.file, self.timeline, c, grid.over(x0, x1)):
+                if p.detail_covers(x0, x1, grid.column_s) or not (settled or p.vb.in_sight()) \
+                        or lod.at_hand(self.file, self.timeline, c, grid.over(x0, x1)):
                     continue
                 pending.append(c)
                 if p.coarse_key == key:
@@ -1687,17 +1741,21 @@ class ChannelStack(QWidget):
         span = x1 - x0
         if self.warmer is not None:
             self.warmer.set_view(0.5 * (x0 + x1), list(self._visible))     # the sweep goes on where the user is looking
-        self._curves_from_memory(settled)
-        pending = self._coarse_pass()
-        if self._auto_zoom and settled:
-            self.zoom_to_fit()                  # the move is over (the render is debounced): fit what is drawn now
+        if settled:
+            pending = self._complete()
+            if self._auto_zoom:                 # the move is over (the render is debounced): fit what is drawn now
+                for c in self._visible:
+                    self.plots[c].auto_y()
+        else:
+            self._curves_from_memory()
+            pending = self._coarse_pass()
         lead_l = lead_r = RENDER_MARGIN
         if not settled and self._pan_dir:
             # panning: the curve is wanted before the view runs off the one on screen, and further on that side
             ahead, lead = self._look_ahead()
             a0, a1 = (x0, min(tl.duration_s, x1 + span * ahead)) if self._pan_dir > 0 else (max(0.0, x0 - span * ahead), x1)
-            pending = [c for c in self._visible if not (self.plots[c].detail_covers(a0, a1, grid.column_s)
-                                                        or lod.at_hand(f, tl, c, grid.over(a0, a1)))]
+            pending = [c for c in self._visible if self.plots[c].vb.in_sight()
+                       and not (self.plots[c].detail_covers(a0, a1, grid.column_s) or lod.at_hand(f, tl, c, grid.over(a0, a1)))]
             if self._pan_dir > 0:
                 lead_r = lead
             else:
