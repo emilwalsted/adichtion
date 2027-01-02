@@ -162,7 +162,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         splash.raise_()
         app.processEvents()                          # paint it before the window build
 
-    from . import theme
+    from . import blas, theme
+    blas.use_one_thread()                            # before any file is opened: see the module
     theme.apply_theme(app)
     _set_application_icon(app)
     try:

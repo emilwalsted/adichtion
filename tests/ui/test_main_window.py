@@ -1,6 +1,9 @@
 """The viewer on the synthetic documents (headless Qt)."""
 import os
+import threading
 import time
+from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -87,8 +90,37 @@ def test_zoom_and_channel_selection(qapp, window, synthetic):
     window.show_all_channels()
     pump(qapp, 0.05)
     assert window.stack.visible_channels == [0, 1, 2, 3]
+    # every channel has the same height to draw in; the lowest row is taller by the time axis it also holds
+    assert wait_until(qapp, lambda: _spread(window.stack) <= 2.0), _spread(window.stack)
     sizes = window.stack.splitter.sizes()
-    assert max(sizes) - min(sizes) <= 1
+    assert max(sizes[:-1]) - min(sizes[:-1]) <= 1 and sizes[-1] > sizes[0] + 10
+
+
+def _spread(stack) -> float:
+    heights = [stack.plots[c].vb.height() for c in stack.visible_channels]
+    return max(heights) - min(heights)
+
+
+def test_the_rows_stay_equal_until_the_user_drags_one(qapp, window, synthetic):
+    window.open_file_sync(synthetic["path"])
+    st = window.stack
+    assert wait_until(qapp, lambda: _spread(st) <= 2.0), _spread(st)
+    before = st.height()
+    window.resize(1400, 1300)                                  # a splitter alone would stretch the time axis' share too
+    assert wait_until(qapp, lambda: st.height() > before + 200 and _spread(st) <= 2.0), (st.height(), _spread(st))
+    sizes = st.splitter.sizes()
+    st.splitter.moveSplitter(sizes[0] + 80, 1)                 # what dragging the first handle does
+    st.splitter.splitterMoved.emit(sizes[0] + 80, 1)
+    pump(qapp, 0.1)
+    dragged = st.splitter.sizes()
+    assert dragged[0] >= sizes[0] + 70
+    window.resize(1400, 1290)
+    pump(qapp, 0.2)
+    assert st.splitter.sizes()[0] > st.splitter.sizes()[1] + 50      # the user's own heights are left alone
+    # rows at their minimum height (many channels: the stack scrolls) have the same height to draw in as well
+    window.resize(1400, 320)
+    st.equalize()
+    assert wait_until(qapp, lambda: _spread(st) <= 2.0), _spread(st)
 
 
 def test_exports_write_the_selection(qapp, window, synthetic, tmp_path):
@@ -196,6 +228,23 @@ def test_the_export_can_be_cancelled_and_leaves_no_file(qapp, window, synthetic,
     assert wait_until(qapp, lambda: "Exported 1,000 rows" in window.statusBar().currentMessage(), timeout=30)
 
 
+def test_nothing_of_qt_holds_on_to_what_the_worker_thread_lets_go_of(qapp, window, synthetic, tmp_path, monkeypatch):
+    """The dialog's Cancel was connected to the event's own ``set``.  PySide keeps a weak reference to the object behind
+    such a slot and takes the connection down when it goes; the worker thread was often the last to let go of the
+    event, so that happened on the worker thread while the GUI thread deleted the dialog (a crash after an export)."""
+    import weakref
+    window.open_file_sync(synthetic["path"])
+    gate, reached = _slow_export(monkeypatch, 5)
+    path = str(tmp_path / "h.csv")
+    window.run_export(ExportRequest(path=path, fmt="csv", selections=window.timeline.selections(0.0, 10.0), channels=[0],
+                                    scope_label="selection"))
+    assert wait_until(qapp, reached.is_set, timeout=20)
+    assert weakref.getweakrefcount(window._export_cancel) == 0
+    gate.set()
+    assert wait_until(qapp, lambda: "Exported 10,000 rows" in window.statusBar().currentMessage(), timeout=30)
+    window._cancel_export()                                     # a click that arrives after the end: nothing to cancel
+
+
 def test_a_failed_export_still_reports_and_leaves_the_old_file(qapp, window, synthetic, tmp_path, monkeypatch):
     window.open_file_sync(synthetic["path"])
     path = tmp_path / "f.csv"
@@ -295,10 +344,12 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QSplashScreen
     import adichtion.ui.app as appmod
-    icon_calls = []
+    from adichtion.ui import blas
+    icon_calls, thread_calls = [], []
     real_set_icon = appmod._set_application_icon
     monkeypatch.setattr(appmod, "_set_application_icon",
                         lambda app: icon_calls.append(app) or real_set_icon(app))
+    monkeypatch.setattr(blas, "use_one_thread", lambda: thread_calls.append(1))
     seen = {"splash": False}
     t0 = time.monotonic()
 
@@ -308,13 +359,13 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
         wins = [w for w in tops if w.__class__.__name__ == "MainWindow"]
         if wins:
             seen.setdefault("first_window_ms", int((time.monotonic() - t0) * 1000))
-        if (not wins or wins[0].file is None) and time.monotonic() - t0 < 15:      # the file opens on a worker thread
+        if (not wins or wins[0].file is None) and time.monotonic() - t0 < 90:      # the file opens on a worker thread
             QTimer.singleShot(50, poll)
             return
         seen["n"] = len(wins)
         seen["file"] = os.path.basename(wins[0].file.path) if wins and wins[0].file else None
         seen["revealed_ms"] = int((time.monotonic() - t0) * 1000)
-        # what the window was doing, for the failure message (this test has timed out on the Windows runners)
+        # what the window was doing, for the failure message (with 15 s this test timed out on slow computers)
         seen["state"] = {"first_window_ms": seen.get("first_window_ms"),
                          "status": wins[0].statusBar().currentMessage() if wins else None,
                          "open_job": wins[0]._open_job if wins else None,
@@ -332,7 +383,7 @@ def test_app_main_opens_the_file_from_the_command_line(qapp, synthetic, monkeypa
     assert seen["revealed_ms"] >= appmod.MIN_SPLASH_MS - 50
     assert not any(isinstance(w, QSplashScreen) and w.isVisible() for w in qapp.topLevelWidgets())
     assert appmod.startup_path(["x", "nope.adicht"]) is None
-    assert icon_calls == [qapp]
+    assert icon_calls == [qapp] and thread_calls == [1]
 
 
 def test_cursor_keys_move_by_sample_and_second(qapp, window, synthetic):
@@ -403,3 +454,67 @@ def test_mark_interval_selects_it_and_shows_all_of_it(qapp, window, synthetic):
     # a block's own interval is labelled with that block only, not with the one that starts where it ends
     window.info._mark_interval("block", 0)
     assert "Block 1" in window.data.where.text() and "Blocks" not in window.data.where.text()
+
+
+def test_the_definitions_of_the_file_before_are_not_looked_for(qapp, window, synthetic, tmp_path, monkeypatch):
+    """Nor shown, should one be on its way when another file is opened: one that has no calculated channels itself."""
+    from adichtion import infer
+    from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
+    plain = str(tmp_path / "plain.adicht")
+    write_synthetic(plain, [SynthChannel(t) for t in ("A", "B", "C")], [SynthRecord(5000, data={c: np.arange(5000) % 100 for c in range(3)})])
+    at_work, go_on, steps = threading.Event(), threading.Event(), []
+
+    def infer_channel(rec, c, length, between):
+        steps.append(c)
+        at_work.set()
+        go_on.wait(20)
+        between()
+        steps.append("the whole of it")
+        return []
+
+    monkeypatch.setattr(infer, "infer_channel", infer_channel)
+    monkeypatch.setattr(window.stack.activity, "quiet_for", lambda s: True)
+    window.open_file_sync(synthetic["path"])
+    assert wait_until(qapp, at_work.is_set, timeout=20)
+    job = window._infer_job
+    window.open_file_sync(plain)
+    window._on_progress(job, "infer", (2, "Flow, smoothed"))        # (it was in the queue)
+    go_on.set()
+    pump(qapp, 0.3)
+    assert steps == [2] and window.definitions == {}
+
+
+def test_the_definitions_are_worked_out_when_the_user_is_quiet(monkeypatch):
+    """Seconds of work that nobody waits for: it stands still while the view moves, and ends when another file is opened."""
+    from adichtion import infer
+    from adichtion.ui.main_window import _infer_job
+    busy, closed, steps, reports = threading.Event(), threading.Event(), [], []
+    busy.set()
+
+    def infer_channel(rec, c, length, between):
+        for i in range(3):
+            between()
+            steps.append((c, i))
+            if c == 7 and i == 1:
+                closed.set()
+        return []
+    monkeypatch.setattr(infer, "infer_channel", infer_channel)
+    job = partial(_infer_job, None, [4, 7, 8], SimpleNamespace(quiet_for=lambda s: not busy.is_set()), closed.is_set, reports.append)
+    done = []
+    t = threading.Thread(target=lambda: done.append(job()))
+    t.start()
+    time.sleep(0.15)
+    assert steps == [] and t.is_alive()
+    busy.clear()
+    t.join(10)
+    assert steps == [(4, 0), (4, 1), (4, 2), (7, 0), (7, 1)] and done == [None]
+    assert [c for c, _ in reports] == [4]
+    closed.clear()
+    steps.clear()
+    busy.set()                                      # a job that is waiting ends as well
+    t = threading.Thread(target=lambda: done.append(job()))
+    t.start()
+    time.sleep(0.05)
+    closed.set()
+    t.join(10)
+    assert not t.is_alive() and steps == [] and done == [None, None]

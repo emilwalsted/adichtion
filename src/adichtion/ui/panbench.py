@@ -5,11 +5,14 @@ The scenario is what a hand on the wheel does: ``steps`` sideways pan steps of a
 ``steps // 2`` zoom steps, in and out, each followed by a pause of ``pause_ms`` of event-loop time (never a tight
 ``processEvents`` loop: it would starve the worker thread and inflate every time, see ``tests/ui/helpers.py``).  The
 steps go through the same code as the mouse (``ChannelViewBox.pan_fraction`` and ``scaleBy`` inside the input
-counters), not through synthesised mouse events.  A window is shown for the few seconds it takes; headless, set
-``QT_QPA_PLATFORM=offscreen`` (then the numbers are the software renderer's and only good for before/after comparisons).
+counters), not through synthesised mouse events.  The recording is loaded first, as it is a moment after it has been
+opened, as far as there is memory for it (``kept_in_memory`` in the report, :class:`adichtion.memory.Plan`).  A window is
+shown for the few seconds it takes; headless, set ``QT_QPA_PLATFORM=offscreen`` (then the numbers are the software
+renderer's and only good for before/after comparisons).
 
 This module imports no Qt until :func:`run_pan` is called, so ``adichtion.bench`` stays Qt-free.  **Only numbers are
-reported**: counts, milliseconds and the file's size and duration, never a name, title, comment or date.
+reported**: counts, milliseconds, the file's size and duration and words from a fixed list, never a name, title,
+comment or date.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ from .. import perf
 
 DEFAULT_STEPS = 50
 DEFAULT_PAUSE_MS = 40
+LOAD_TIMEOUT_S = 120.0                  # a recording that takes longer than this to load is measured as far as it has come
 DEFAULT_VIEW_S = 600.0                  # the view the scenario starts from: 10 minutes (a quarter of the file when that is shorter)
 
 
@@ -80,7 +84,7 @@ def run_pan(path: str, steps: int = DEFAULT_STEPS, pause_ms: int = DEFAULT_PAUSE
         from .main_window import MainWindow
 
         w = MainWindow()
-        w.stack.set_warmup(False)                           # the scenario measures the pan, not whatever the user's setting adds
+        w.stack.set_warmup(True)                            # whatever the user's setting is
         w.resize(width, height)
         w.show()
         _pump(app, 0.2)
@@ -88,6 +92,7 @@ def run_pan(path: str, steps: int = DEFAULT_STEPS, pause_ms: int = DEFAULT_PAUSE
         stack = w.stack
         if stack.timeline is None or not stack.visible_channels:
             raise ValueError("the file has no channel with data to show")
+        loaded = _wait(app, lambda: stack.warmer.finished, LOAD_TIMEOUT_S)
         duration = stack.timeline.duration_s
         span = min(view_s, duration / 4.0)                # a view with room to pan: at most a quarter of a short file
         t0 = max(0.0, duration / 2.0 - span / 2.0)
@@ -125,6 +130,7 @@ def run_pan(path: str, steps: int = DEFAULT_STEPS, pause_ms: int = DEFAULT_PAUSE
             "scenario": {"pan_steps": max(1, steps), "zoom_steps": zoom_steps, "pause_ms": int(pause_ms),
                          "start_view_s": round(span, 3), "window_px": [int(width), int(height)],
                          "channels_shown": len(stack.visible_channels),
+                         "kept_in_memory": stack.file.plan.value, "loaded": int(loaded),
                          "pan_wall_ms_per_step": round(pan_wall * 1000.0 / max(1, steps), 3),
                          "zoom_wall_ms_per_step": round(zoom_wall * 1000.0 / max(1, zoom_steps), 3) if zoom_steps else 0.0,
                          "platform": _platform(), "event_types_timed": int(not had_app)},
@@ -145,6 +151,7 @@ def format_pan(r: dict[str, Any]) -> str:
     sc = r["scenario"]
     lines = [f"pan        {sc['pan_steps']} pan + {sc['zoom_steps']} zoom steps, {sc['pause_ms']} ms apart, from a "
              f"{sc['start_view_s']:.0f} s view, {sc['channels_shown']} channels, window {sc['window_px'][0]}x{sc['window_px'][1]} ({sc['platform']})",
+             f"           kept in memory: {sc['kept_in_memory']}" + ("" if sc["loaded"] else " (not all loaded yet)"),
              f"           wall per step: pan {sc['pan_wall_ms_per_step']:.1f} ms, zoom {sc['zoom_wall_ms_per_step']:.1f} ms "
              f"(includes the {sc['pause_ms']} ms pause)",
              f"  {'event':<34}{'count':>7} {'total ms':>10} {'mean':>8} {'max':>8}"]

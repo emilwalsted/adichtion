@@ -2,16 +2,183 @@
 
 Daterede beslutninger og afgjorte punkter. Nyeste øverst.
 
-## 2026-12-30 — Actions er låst til et commit, og kun `v*`-tags og `main` kan udgive på PyPI
+## 2027-01-02 (8) — Before a push the tests are run as on GitHub
 
-Emils valg efter en sikkerhedsgennemgang. Workflows brugte actions via et versionstag, og et tag kan flyttes: den, der
-styrer en actions repo, kunne have kørt sin egen kode i bygningen af en release.
+Emil's wish, after five tests of the viewer had passed on the Mac, where the suite was run in parts side by side, and failed on
+GitHub. A sixth failed on the Mac's slow cores. The viewer was right each time. The tests leaned on the computer they were
+written on.
 
-- **Alle actions står på et helt commit-SHA** med versionen som kommentar, også `pypa/gh-action-pypi-publish` (commit'et,
-  `v1.14.2` peger på, har sit eget image; det annoterede tags eget SHA har ikke). `tests/test_workflow_actions_pinned.py`
-  kræver det, og repoets indstilling afviser en action uden SHA.
-- **Miljøet `pypi`** tager kun imod `v*`-tags og `main`, ud over den påkrævede godkender. `testpypi` er uændret: ingen
-  installerer derfra. Opskriften på at skifte en version står i `docs/RELEASING.md` afsnit 6.
+- **On the width of its letters** (two tests), **on the wheel events of macOS** (one), and **on its speed** (three): on how far
+  the background had come by the time the test looked.
+- **`scripts/tests_as_on_github.py`** runs the whole suite in one process, as `tests.yml` does, three times side by side: as it
+  is; with `--elsewhere`, which is narrower letters, the wheel of another system, and on a Mac the slow cores alone; and with
+  `--squares`. On the old tests it finds four of the five that failed on GitHub, and the sixth. The fifth is a race that did
+  not show. It takes about 11 minutes on the Mac.
+- **`--squares` is for the Windows jobs.** Without a screen Qt finds no font on those computers, and draws every letter as a
+  square, as wide as the font is high. (Found in the figures of RespMech's CI, which come out the same to the pixel with such
+  a font.) `tests/ui/squares.ttf` has that one glyph. One test was still wrong with it after the five were mended: it asked
+  for the units of a narrow table to be in full sight beside the longest number.
+- **The viewer tests wait with `helpers.at_rest`** before they change something under the view: until no pass is due, the
+  worker is done and the axes have found their width.
+
+## 2027-01-02 (7) — An export no longer takes the viewer down
+
+The app could crash right after an export: about once in 200 in a stress test, which took down four processes of four.
+
+- **The cause:** the progress dialog's `canceled` was connected to `cancel.set`, a method of a `threading.Event`. PySide
+  watches the object behind a bound method that is no QObject through a weak reference. When the worker thread was the last
+  to let go of the event, the connection was taken down on the worker thread while the GUI thread deleted the dialog.
+- **The cure:** the signal goes to a method of the window (`MainWindow._cancel_export`). The same test
+  then made 111,173 exports without a crash.
+- **The rule** (`ui/CLAUDE.md`): a signal is connected to a method of a QObject or to a plain function, never to a bound
+  method of an object that a worker thread also holds.
+
+## 2027-01-02 (6) — The recovery of calculated channels waits for a quiet user and uses one core
+
+Recovering the definitions of the calculated channels starts when a file is opened. With the numpy of the dmg (OpenBLAS) it
+used every core for the first seconds, 40 s of processor time for 4 s of waiting, and for as long as it ran it took turns with
+the GUI thread at the interpreter, which cost a zoom with many channels some of its pictures.
+
+- **`infer_channel(..., between=)`** is called between two steps of the search, every few milliseconds. The viewer waits in
+  it while the user is moving about, and raises in it when another file is opened. The answers are the same.
+- **The app sets OpenBLAS to one thread** (`ui/blas.py`): the products are so small that ten threads took longer (4.1 s
+  against 2.9 s) and gave the same answers. Only the app does it. In a program that uses adichtion as a library the
+  threads are the program's own business.
+
+## 2027-01-02 (5) — The picture follows the fingers, and a swipe is one thing to its end
+
+Emil's choice: the movement follows the fingers one to one. A swipe used to move the view a tenth of its width per notch of
+a wheel, which in a large window is more than twice as far as the fingers went, and one that was not quite level zoomed
+on the way.
+
+- **Two fingers on a trackpad take hold of the picture.** It moves as far as they do and runs on when they let go. That takes a
+  system that says where a swipe begins and ends: macOS, and Linux under Wayland (where nothing runs on). A touchpad on
+  Windows or X11 sends what a wheel sends, and works as it did.
+- **The first 4 points decide whether a swipe is a pan or a zoom**, and it stays that to its end (`ChannelPlotWidget._swipe`).
+  Nothing of the first points is lost. A zoom stops when the fingers lift; only a pan runs on.
+- **A pinch zooms around the fingers.**
+- **Over a y-axis, up and down or a pinch is a zoom of that axis.** Sideways it is the same pan as over the curves.
+- **A pan moves by whole device pixels** and keeps the rest for the next event (`ChannelViewBox.translateBy`), so the curves
+  on screen move as they are, with nothing worked out again or rounded another way. The grid lines are placed anew with every move,
+  as before.
+- **A wheel mouse is unchanged:** it has no such phases and steps a tenth of the view per notch.
+- **Tried with synthetic events only** (`tests/ui/test_gestures.py`), not yet with a real finger, nor on Windows or Linux.
+
+## 2027-01-02 (4) — One paint of the window per move
+
+Every plot is a scene of its own, and each of them had the whole window painted and sent to the screen: a move of nine
+channels got there in ten rounds, one plot after the other. Together with the work per plot it took 36 ms per picture, so a
+scroll ran at 23 pictures a second.
+
+- **`OnePaint`** holds the updates of the window back while a move is handled, and then has it painted once. What the
+  picture still needs (the curves, see (2)) is made in the same turn, once for however many moves it is of.
+- **Less work per plot, with the same pixels:** the grid lines are worked out once for all plots (`TimedAxis`) and drawn
+  with a clip, which makes Qt take its fast path; the axis label is set again only when it changes; items that never draw are
+  not asked to; nothing of the window is drawn underneath a plot, where a point is a whole number of pixels; the cursor and
+  an interval repaint only the strips they leave and reach.
+- **The panels are quiet:** the numbers beside the plots change without a new layout of the window (`QuietLabel`,
+  `DataPanel._lay_out`).
+- **Plots that are scrolled out of sight stay behind** while the view moves (`ChannelViewBox.behind`) and are brought to
+  where it is when it is at rest or they come into sight. They took as much of every picture as the ones that are seen.
+- **The rows of channels are equally high to draw in.** The lowest holds the time axis as well, which used to take its
+  height from the curve.
+
+Measured in a real window (Apple M4, 60 Hz, 1710 x 1040 points at two pixels per point), a 30 min recording of nine channels at
+4 kHz: 60 pictures a second while scrolling and zooming, where it was 22 to 26; 21 channels likewise, and 58 from the
+moment the file opens, where it was 5. A click on a channel shows in 22 to 28 ms (73), an interval follows the mouse at 60
+pictures a second (24), a channel is switched on or off in 20 to 57 ms (160).
+
+**Tried in prototypes and not taken:** pyqtgraph's OpenGL switch (38 to 39 pictures a second, slower than this), one
+`QGraphicsScene` for all the plots (12 ms per picture for nine channels, no better than plots without the waste), and two or
+four threads for the decoding (46 and 27 pictures a second instead of 60: the interpreter lets one of them work at a
+time). One drawing surface of our own for all the curves would be faster still, but is only needed for many channels on
+a 120 Hz screen.
+
+## 2027-01-02 (3) — One stroke per column of device pixels
+
+A curve used to be an envelope of as many min/max pairs as the plot had points, joined by a line and drawn on a screen with
+two pixels per point. 35 to 79 % of its pixels were not where the samples are, and a quarter of them changed from one
+picture to the next while scrolling.
+
+- **Each column of device pixels shows the stretch from the lowest to the highest point that the line through the samples
+  reaches inside it** (`ui/columns.py`, `StrokeCurve`). Zoomed in to four columns or more per sample, it is the line
+  through the samples themselves. Nothing is left out or smoothed.
+- **The columns belong to the zoom, not to the view** (`PixelGrid`), so a stretch of the recording gives the same strokes in
+  every pass and nothing shimmers.
+- **Measured against every sample of a 30 min recording that is in memory:** no pixel differs in views of 5, 26 and 120 s, at
+  rest and in the first picture after a move. In a view of 600 s it is 2 to 4 % and for the whole recording 1 %, never by
+  more than one pixel: those are made from min/max cells an eighth of a column wide or less, each given to the column it
+  begins in. A picture after a move is the one before it, moved: no pixel differs there either.
+- **A channel with much noise looks denser than before.** That is how it is: the strokes are the samples' own range.
+
+## 2027-01-02 (2) — A recording is kept in memory when there is room for it
+
+Builds on the background decoding of 2026-10-05 (1). Emil's rule: the recording goes in memory, but what it takes is weighed against
+the memory that is free and the size of the recording, so that the right strategy is chosen. What is in memory can be drawn in
+the same picture as the move; what has to be decoded first cannot, however good the guess at where the user is going.
+
+- **The plan** (`adichtion.memory.Plan`, `choose`) is made when the file is opened. The recording may take at most half of
+  the memory that is free, and must leave a sixteenth of the installed memory free, at least 512 MB.
+  - *Everything:* the samples of every block and its min/max summaries. 30 min of nine channels at 4 kHz take 150 MB, loaded
+    in under a second on an Apple M4.
+  - *Overviews:* the min/max summaries alone, 20 MB for that recording. Wide views are made from them; the samples of a close
+    one are decoded as before, and blocks beside the view ahead of time.
+  - *On demand:* the small summaries alone, as in 1.2.0.
+- **It can change while the file is open.** The memory is looked at every 2 s, and every quarter of a second during the
+  loading, whatever the user is doing. When it has become short, the samples are given back, and the next time the finer
+  summaries. They are not taken again until the file is opened again or *View, Load the recording in the background* is
+  switched on anew. If an allocation fails all the same, the plan goes the same way down: to *overviews* when there is no
+  room for the samples, to *on demand* when there is none for the finer summaries. Nothing is lost.
+- **When another file is opened, the memory of the one before goes back first**, so the new plan is made from what is free
+  then.
+- **A block that cannot be decoded** (a damaged file) is passed over and not tried again. The channel it belongs to keeps the
+  coarse curve of the block index in views so wide that a pixel spans a quarter of a block or more. After 200 such blocks in a
+  row the loading is given up (the file is gone, or was cut short): what has been loaded is still shown, and
+  the memory is still looked after.
+- **What is given back is free for other programs at once.** The samples and the summaries lie in pages of their own
+  (`memory.pages`). macOS keeps numpy's own arrays of these sizes for the program after they are freed: 0.7 GB stayed when
+  a 2.2 GB recording had given its overviews back and was closed. Now the whole process is down to 33 MB.
+- **A very large recording** (2.2 GB, 152,000 blocks) takes 5.4 GB and about 20 s to load on a computer with 19 GB free. It
+  scrolls at 60 pictures a second from the moment it opens, with room for the overviews alone as well.
+- **Free memory is what can be had without pushing another program's data out:** `MemAvailable` on Linux, the smaller of free
+  physical memory and what may still be committed on Windows, and on macOS free, purgeable and file-backed pages
+  (`host_statistics64`). macOS used to be given half of its installed memory, which also decided the size of the
+  block cache (`default_cache_bytes`); that now follows the real figure too, still between 256 MB and 1 GB.
+- **The loading goes on while the user moves**, with at most half a core; at rest it uses one. With the two other plans the
+  background waits for a quiet user, as before.
+- **Two summaries per block:** 32 buckets, as before, and 512 cells. A view is made from them as soon as eight or more go
+  into a column of pixels. All the records of a channel lie end to end, so a wide view of hundreds of records takes no
+  longer than one of a single record.
+- **Nothing changes for the library and the command line:** `AdichtFile.plan` is *on demand* until a program asks for more
+  with `AdichtFile.keep`. The one exception is a file whose `Map` stream can only be scanned. Its blocks now leave summaries
+  when they are decoded, as those of every other file always did, and `Record.overview(from_summaries=True)` and
+  `summary_overview` answer from them: envelopes up to one summary bucket wider than from the samples.
+- **The values are the same** whatever the plan (`tests/test_memory.py`, `tests/ui/test_from_memory.py`).
+
+## 2027-01-02 (1) — The bit planes are transposed 64 bits at a time
+
+Decoding decides how fast a recording is loaded, and whether the viewer keeps ahead of a scroll when there is no memory for
+it. Most of a block's time went to unpacking every bit to a byte and shifting it into place.
+
+- **`blocks._transpose_bits`** takes eight planes at a time as 8 x 8 bit matrices in 64-bit words and transposes them by three
+  rounds of exchanging bits. An int16 block is decoded 2.6 to 3 times as fast, a float32 block 2.2 times.
+- **The same to the bit:** `tests/test_planes.py` compares it with the old decoder, which is kept there, on the extremes of
+  both types, on planes of odd sizes and on damaged blocks, whose errors are the same too. The integration tests against
+  LabChart's own exports pass as before.
+
+## 2027-01-01 — The tests also run on the packages the dmg ships
+
+The test jobs use the versions pip picks on the runner. A trial build showed that the Windows and Ubuntu installers hold
+the same versions, but the dmg does not. briefcase installs for macOS 12 (`min_os_version`), which gives it PySide6
+6.9.3 and OpenCV 4.10.0.84, and that OpenCV sets no upper bound on numpy, so numpy is 2.6.0. The test jobs had 6.12.1,
+4.12.0.88 and 2.2.6. The dmg of 1.2.0 was the same case, with numpy 2.5.5.
+
+- **`tests.yml` has a job for the dmg:** briefcase creates the app, and the suite runs on the app's own packages with
+  Python 3.12. The versions are briefcase's choice, as in a release, so the job follows the app when the requirements,
+  `min_os_version` or PyPI change.
+- **Not chosen: holding numpy in the dmg at the tests' version.** PySide6 and OpenCV would still differ.
+- **Checked on the trial build's app:** the suite passes on its packages, and its exports of synthetic recordings are
+  the same as those of the tested code.
 
 ## 2026-12-31 — The layout of a v10 or v15 channel entry is measured, and v15's min/max are read
 
@@ -27,6 +194,17 @@ those of the LabChart 8 copies.
 - **v10 stores none.** Both fields hold 0x7F887000 (a NaN) in every entry of the two recordings, so they are not read:
   a block's min/max are found by decoding it.
 - **The layout is pinned in a test by byte offsets**, not only by the reader and the writer agreeing with each other.
+
+## 2026-12-30 — Actions er låst til et commit, og kun `v*`-tags og `main` kan udgive på PyPI
+
+Emils valg efter en sikkerhedsgennemgang. Workflows brugte actions via et versionstag, og et tag kan flyttes: den, der
+styrer en actions repo, kunne have kørt sin egen kode i bygningen af en release.
+
+- **Alle actions står på et helt commit-SHA** med versionen som kommentar, også `pypa/gh-action-pypi-publish` (commit'et,
+  `v1.14.2` peger på, har sit eget image; det annoterede tags eget SHA har ikke). `tests/test_workflow_actions_pinned.py`
+  kræver det, og repoets indstilling afviser en action uden SHA.
+- **Miljøet `pypi`** tager kun imod `v*`-tags og `main`, ud over den påkrævede godkender. `testpypi` er uændret: ingen
+  installerer derfra. Opskriften på at skifte en version står i `docs/RELEASING.md` afsnit 6.
 
 ## 2026-12-28 — The older formats v10 and v15 are read, and what does not fit is refused
 
@@ -57,6 +235,39 @@ pull request was reviewed.
   tick rate, no video.
 - **v26 and v29 files read exactly as before:** the synthetic writer's existing documents are byte-identical, and so is
   everything the API returns for them.
+
+## 2026-12-28 — A record can leave channels out
+
+GitHub pull request #2, from a user with LabChart for Windows recordings in which some records have inactive channel
+slots or list fewer channels than the file declares (docs/FORMAT.md §3.4). 1.2.0 refused most such files: the parser
+wanted every channel in every record, and the scan could not divide the sub-blocks. Where they did divide, as when one
+channel is switched off in every record, the scan opened the file with too few channels and gave them the first titles:
+every channel after the slot had its neighbour's name, in the app and in the exports, and nothing said so. That had been
+so since 1.0.0 (seen with synthetic files). The pull request made the parser and the sub-block index accept them; what
+follows was decided when it was reviewed.
+
+- **An entry is found by its channel number, not by its place in the record's list** (`ChartData.channel_record`). With an
+  inactive slot before it an entry stands one place earlier, and the pull request still looked it up by place: every
+  channel after such a slot got its neighbour's units and scaling, so wrong values from right samples.
+- **What a channel is comes from the first record that stores it** (`AdichtFile.first_record`): the rate, units, range
+  and heading in `adichtion info`, the app and the exports. The first record of the file is not enough when a channel was
+  added later.
+- **In a table such a channel is an empty column (NaN),** as a slow channel without a sample in the record is (2026-12-08):
+  a table of several records has one header, and leaving the column out of some records would move the others. It has no
+  say in the table's rate. A record that stores none of the channels asked for gives no rows. LabChart's own export of
+  such a record has not been seen.
+- **`Record.read_ticks` returns NaN for such a channel, one per tick,** and still nothing at all for a channel no record
+  stores. This also changes LabChart for Mac documents, deliberately: an input switched off in some blocks gave an empty
+  array there, and an export of it with other channels stopped with a numpy error. Its units in those blocks are now the
+  ones it has elsewhere (it was called "counts" there); it has no samples for them to convert.
+- **`AdichtFile.has_data` is false for a slot no record stores,** as for a Mac document's calculated channels, so the app
+  and the exports leave it out; `Record.has_data` asks one record.
+- **The scan refuses a file that holds sample data for another number of channels than its header lists**
+  (`ChartDataError`). It counts the channels by dividing the sub-blocks and cannot know which are missing; an error is
+  better than a signal under another channel's name. A header without a usable count is still accepted.
+- **Files whose records store every channel read exactly as before:** the synthetic writer's existing documents are
+  byte-identical, and so is everything the API returns for them. The layout itself is known from the contributor's
+  report; only synthetic files have been read here.
 
 ## 2026-12-08 — Channels sampled below the tick rate are read through blocks of their own
 

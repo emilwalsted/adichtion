@@ -154,3 +154,23 @@ def test_infer_channel_options(derived_document):
         # the plain integral is not offered for a range that does not start at the record start
         later = infer_channel(rec, 8, start=10_000, length=20_000)
         assert all(h.kind not in ("integral", "spiro_volume") for h in later)
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_a_program_can_wait_between_two_steps_of_the_search_or_end_it(derived_document):
+    with AdichtFile(derived_document) as f:
+        rec = f.records[0]
+        for c in (5, 7, 10):                    # a corrected integral, a moving RMS, a sum of two channels
+            steps = []
+            assert infer_channel(rec, c, length=N, between=lambda: steps.append(1)) == infer_channel(rec, c, length=N)
+            assert len(steps) > 50
+            left = iter(range(20))
+
+            def between():
+                if next(left, None) is None:
+                    raise _Stop
+            with pytest.raises(_Stop):
+                infer_channel(rec, c, length=N, between=between)

@@ -1,16 +1,17 @@
-"""Prefetch and background warm-up in the viewer (headless Qt): it starts with a file, indexes it while the window is
-idle, can be switched off (and the choice survives), never outlives its file, and does not make the GUI thread stall."""
+"""Prefetch and background warm-up in the viewer (headless Qt), of a recording there is no memory for (with room, see
+test_from_memory.py): it starts with a file, indexes it while the window is idle, can be switched off (and the choice
+survives), never outlives its file, and does not make the GUI thread stall."""
 import time
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QTimer
 
 from adichtion import AdichtFile
 from adichtion.blocks import BLOCK_TICKS
 from adichtion.synth import SynthChannel, SynthRecord, write_synthetic
 from adichtion.ui.warmup import channel_blocks
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 RECORDS = 1200                                     # one second and one block each, 1200 s in all: so many records that the
 TICKS = 1000                                       # whole-file view is answered from the block index and decodes nothing
@@ -46,6 +47,11 @@ def _quick_pauses(monkeypatch):
     monkeypatch.setattr(warmup, "MIN_PAUSE_S", 0.0)
 
 
+@pytest.fixture(autouse=True)
+def _not_in_memory(window):
+    no_room(window)
+
+
 def quick(w, duty=1.0):
     w.idle_s = 0.0
     w.duty = duty
@@ -75,7 +81,7 @@ def test_the_status_bar_shows_the_percentage_while_it_runs(qapp, window, big):
     window.open_file_sync(big)
     w = window.stack.warmer
     quick(w, duty=0.5)
-    assert wait_until(qapp, lambda: window.warm_label.text().startswith("Indexing "),
+    assert wait_until(qapp, lambda: window.warm_label.text().startswith("Loading "),
                       timeout=20)
     txt = window.warm_label.text()
     assert txt.endswith(" %") and 0 <= int(txt.split()[1]) < 100
@@ -86,7 +92,7 @@ def test_the_status_bar_shows_the_percentage_while_it_runs(qapp, window, big):
 def test_switching_it_off_stops_the_sweep_and_the_choice_is_remembered(qapp, window, doc):
     window.act_warmup.setChecked(False)
     assert window.stack.warmup_enabled is False
-    assert QSettings("adichtion", "adichtion-tests").value("view/warmup", True, type=bool) is False
+    assert window.settings.value("view/warmup", True, type=bool) is False
     window.open_file_sync(doc)
     quick(window.stack.warmer)
     pump(qapp, 0.6)
@@ -140,7 +146,7 @@ def test_a_detail_pass_prefetches_the_blocks_next_to_the_view(qapp, window, doc)
     assert wait_until(qapp, lambda: all(p.level in ("envelope", "coarse") for p in window.stack.plots), timeout=20)
     pump(qapp, 0.2)
     window.stack.set_range(100.0, 110.0)                         # ten records wide: decoded samples
-    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, 800) for p in window.stack.plots), timeout=20)
+    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, window.stack.column_s()) for p in window.stack.plots), timeout=20)
     blocks = channel_blocks(f, window.timeline, 0)
     assert blocks.in_range(97.5, 112.5) == slice(97, 113)         # the pass decoded these records' blocks ...
     assert wait_until(qapp, lambda: w.decoded >= 10 and not w._has_prefetch(), timeout=20)
@@ -161,7 +167,7 @@ def test_a_prefetch_waits_for_the_user(qapp, window, doc):
     assert wait_until(qapp, lambda: all(p.level in ("envelope", "coarse") for p in window.stack.plots), timeout=20)
     pump(qapp, 0.2)
     window.stack.set_range(100.0, 110.0)
-    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, 800) for p in window.stack.plots), timeout=20)
+    assert wait_until(qapp, lambda: all(p.detail_covers(100.0, 110.0, window.stack.column_s()) for p in window.stack.plots), timeout=20)
     n = w.decoded
     t_end = time.monotonic() + 0.25
     while time.monotonic() < t_end:                              # the user keeps moving the cursor
@@ -229,7 +235,7 @@ def test_a_late_progress_report_of_the_file_before_is_ignored(qapp, window, doc,
     window.stack._on_warm_progress(old_job, "warm", (37, 100))
     assert window.warm_label.text() == ""
     window.stack._on_warm_progress(window.stack._warm_job, "warm", (37, 100))
-    assert window.warm_label.text() == "Indexing 37 %"
+    assert window.warm_label.text() == "Loading 37 %"
 
 
 def test_a_render_result_of_the_file_before_is_dropped(qapp, window, doc, synthetic):

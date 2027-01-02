@@ -71,6 +71,10 @@ def samples_dir():
 # -- slow tests (the long fuzzing run, the multi-gigabyte file): only with --runslow or ADICHTION_SLOW=1
 def pytest_addoption(parser):
     parser.addoption("--runslow", action="store_true", default=False, help="run the tests marked slow")
+    parser.addoption("--elsewhere", action="store_true", default=False,
+                     help="run the viewer tests as on another computer: with narrower letters and the wheel of another system")
+    parser.addoption("--squares", action="store_true", default=False,
+                     help="run the viewer tests with letters as wide as they are high, as on GitHub's Windows computers")
 
 
 def pytest_configure(config):

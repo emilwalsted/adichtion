@@ -22,9 +22,11 @@ from .data_panel import DataPanel
 from .export_dialog import ExportDialog, ExportRequest
 from .info_panel import InfoPanel
 from .panel import titled_panel
+from .quiet_label import QuietLabel
 from .startup_dialog import StartupDialog
 from .timeline import Timeline
 from .video_panel import VideoPanel
+from .warmup import IDLE_S, POLL_S
 from .workers import JobRunner
 
 # LabChart for Mac documents have no extension: "All files" is how they are picked
@@ -105,7 +107,7 @@ class MainWindow(QMainWindow):
         # wide enough for its longest text, so that it appearing never lays the status bar out again (measured: 90 ms)
         self.warm_label = QLabel("")
         self.warm_label.setProperty("status", "muted")
-        self.warm_label.setMinimumWidth(self.warm_label.fontMetrics().horizontalAdvance("Indexing 100 %") + 16)
+        self.warm_label.setMinimumWidth(self.warm_label.fontMetrics().horizontalAdvance("Loading 100 %") + 16)
         self.warm_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.statusBar().addPermanentWidget(self.warm_label)
         self.stack.warmProgress.connect(self._on_warm_progress)
@@ -113,6 +115,7 @@ class MainWindow(QMainWindow):
         self.stack.cursorChanged.connect(self._on_cursor)
         self.stack.selectionChanged.connect(self._on_selection)
         self.stack.rangeChanged.connect(self._on_range)
+        self.stack.one_paint.widgets.append(self.readout)        # it shows the range: painted with the plots, not before them
         # statistics and exports run on their own thread so they never delay a render, and the
         # inference of calculated-channel definitions (seconds per channel) on a third, so the
         # data panel never waits behind it
@@ -197,10 +200,10 @@ class MainWindow(QMainWindow):
         self.act_drag_selects = act("Drag selects an interval", self.set_drag_selects, None,
                                     "On: a left drag over a channel selects an interval and Alt+drag pans. "
                                     "Off: a left drag pans and Alt+drag selects.", checkable=True)
-        self.act_warmup = act("Index in the background", self.set_warmup, None,
-                              "While you are not touching the window, read the rest of the file in the background so that "
-                              "zooming out and viewing the whole file are quick. Uses a little processor time; the "
-                              "progress is shown in the status bar.", checkable=True)
+        self.act_warmup = act("Load the recording in the background", self.set_warmup, None,
+                              "Load the recording into memory while you look at it, as much of it as there is free memory "
+                              "for, so that it can be scrolled and zoomed without a break at full resolution. The progress "
+                              "is shown in the status bar. Off: samples are read from the file as they are needed.", checkable=True)
         self.act_scroll_left = act("Scroll left", lambda: self.stack.scroll_view(-0.5), "Alt+Left",
                                    "Move the view half a screen earlier")
         self.act_scroll_right = act("Scroll right", lambda: self.stack.scroll_view(0.5), "Alt+Right",
@@ -279,7 +282,7 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
         tb.addWidget(spacer)
-        self.readout = QLabel("")
+        self.readout = QuietLabel(right=True)
         self.readout.setProperty("status", "muted")
         self.readout.setContentsMargins(8, 0, 8, 0)
         tb.addWidget(self.readout)
@@ -314,16 +317,16 @@ class MainWindow(QMainWindow):
         self.settings.setValue("view/dragSelects", bool(on))
 
     def set_warmup(self, on: bool) -> None:
-        """Background indexing of the file while the window is idle (the choice survives a restart)."""
+        """Loading of the recording in the background (the choice survives a restart)."""
         self.stack.set_warmup(on)
         self.settings.setValue("view/warmup", bool(on))
 
     def _on_warm_progress(self, done: int, total: int) -> None:
-        """"Indexing 38 %" in the status bar while the background warm-up runs; nothing when it is off or done."""
+        """"Loading 38 %" in the status bar while the recording is loaded; nothing when that is off or done."""
         if total <= 0 or done >= total:
             self.warm_label.setText("")
             return
-        self.warm_label.setText(f"Indexing {100 * done // total} %")
+        self.warm_label.setText(f"Loading {100 * done // total} %")
 
     # -- files --------------------------------------------------------------------------
     def recent_files(self) -> list[str]:
@@ -459,6 +462,8 @@ class MainWindow(QMainWindow):
         old = self.file
         if self._export_cancel is not None:
             self._export_cancel.set()               # an export still reading the old file stops (nothing is left behind)
+        # so does the search for the definitions of its calculated channels, and what it still has to say is not for this file
+        self._infer_job = self.infer_runner.submit("infer", lambda stale, report: None)
         self.file = f
         with perf.span("install.timeline"):
             self.timeline = Timeline(f) if f is not None else None
@@ -497,7 +502,7 @@ class MainWindow(QMainWindow):
         if not targets or not f.records:
             return
         rec = max(f.records, key=lambda r: r.ticks)
-        self._infer_job = self.infer_runner.submit("infer", partial(_infer_job, rec, targets))
+        self._infer_job = self.infer_runner.submit("infer", partial(_infer_job, rec, targets, self.stack.activity))
 
     def set_definition(self, channel: int, text: Optional[str]) -> None:
         if text:
@@ -715,9 +720,17 @@ class MainWindow(QMainWindow):
         dlg.setMinimumDuration(300)
         dlg.setAutoClose(False)                     # the dialog is closed by _finish_export, not when the bar fills
         dlg.setAutoReset(False)
-        dlg.canceled.connect(cancel.set)
+        dlg.canceled.connect(self._cancel_export)   # a method of the window, never the event's own: see _cancel_export
         dlg.setValue(0)
         self._export_dialog = dlg
+
+    def _cancel_export(self) -> None:
+        """The dialog's Cancel.  The signal is connected to this method of the window, not to ``cancel.set``: PySide
+        watches the object behind a bound method that is no QObject with a weak reference, and when the worker thread
+        is the last to let go of the event, that reference takes the connection down on the worker thread while the
+        GUI thread deletes the dialog.  It crashed about once in 200 exports."""
+        if self._export_cancel is not None:
+            self._export_cancel.set()
 
     def _export_progress(self, done: int, total: int) -> None:
         dlg, req = self._export_dialog, self._export_request
@@ -837,13 +850,26 @@ def _stats_job(f, tl, t0, t1, stale, report):
     return f.n_channels
 
 
-def _infer_job(rec, targets, stale, report):
+class _Superseded(Exception):
+    """Ends a job in the middle of its work: another file has been opened, or the window is closing."""
+
+
+def _infer_job(rec, targets, activity, stale, report):
+    """The definitions of the calculated channels, one after the other.  Seconds of work that nobody waits for, so it
+    stands still while the user moves about in the recording: the curves need the interpreter and the memory it uses."""
     from ..infer import infer_channel
-    for c in targets:
+
+    def between() -> None:
+        while not stale() and not activity.quiet_for(IDLE_S):
+            time.sleep(POLL_S)
         if stale():
-            return None
+            raise _Superseded
+
+    for c in targets:
         try:
-            hyps = infer_channel(rec, c, length=200_000)
+            hyps = infer_channel(rec, c, length=200_000, between=between)
+        except _Superseded:
+            return None
         except Exception as exc:                    # noqa: BLE001 - one channel must not stop the rest
             report((c, f"inference failed: {exc}"))
             continue

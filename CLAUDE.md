@@ -41,6 +41,10 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
    LabChart's up-sampling, `AdichtFile.block_table` (one flat table of the block index per channel, for the
    viewer's vectorised curves), video clips (and the timing of LabChart for Mac
    movies).
+   `memory.py` — how much of a recording is kept in memory: the plan (`Plan`, `choose`, `memory_status`), the store
+   for the samples (`SampleStore`) and `pages`, arrays whose memory the computer has back when they are let go of (use it
+   for anything that grows with the recording). `AdichtFile.keep(plan)` carries the plan out. The viewer asks for it;
+   the library and the command line stay with `Plan.ON_DEMAND` (docs/beslutninger.md 2027-01-02 (2)).
 5. `export.py` (with `matfile.py`, a numpy-only MATLAB level-5 writer), `cli.py` — export to
    LabChart text, CSV, TSV, Excel and MATLAB, and the command line. `videoclip.py` cuts the video of an exported
    interval into a clip with an ffmpeg program (stream copy or H.264; docs/beslutninger.md 2026-10-05 (4)); it is Qt-free
@@ -101,9 +105,12 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
 
 ## Working notes
 
-- **Block summaries and the cache** (`file._ChannelSummaries`, `_BlockCache`, `docs/beslutninger.md`
-  2026-10-04 (3)): `decode_block` leaves a 32-bucket min/max summary of each block it decodes for the
-  first time; `Record.summary_overview` / `overview(from_summaries=True)` (only `lod` asks for it) serves a
+- **Block summaries and the cache** (`file.ChannelSummaries`, `_BlockCache`, `docs/beslutninger.md`
+  2026-10-04 (3) and 2027-01-02 (2)): `decode_block` leaves a min/max summary of each block it decodes for the
+  first time, 32 buckets and, unless the plan is *on demand*, 512 finer cells. The blocks of all the records of a
+  channel lie end to end (`AdichtFile.summaries(channel)`); a record's own part is `summary_store`. The cells can be
+  given back while another thread reads them: look at `have` first and take the arrays once.
+  `Record.summary_overview` / `overview(from_summaries=True)` (only `lod` asks for it) serves a
   detail pass from them when every block in range has one and a pixel bucket is at least a summary bucket
   wide. The cache is limited in bytes and keeps 16-bit blocks as int16; `decode_block` still returns int32.
   Anything new that reads `Record.overview` keeps the exact (decoded) answer unless it opts in.
@@ -120,10 +127,16 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `perf.quiet_span` (aggregated, printed only above `slow_ms`) and `perf.count` (totals in the
   summary) serve the steps that run many times per pan step; the viewer's pan events are listed in
   `src/adichtion/ui/CLAUDE.md`. `adichtion bench FILE --pan` (`ui/panbench.py`, Qt imported only
-  when it runs, so `bench.py` stays Qt-free) drives a real `MainWindow`.
+  when it runs, so `bench.py` stays Qt-free) drives a real `MainWindow` with the recording loaded.
 
 - LabChart's "block" = this library's `Record` (following the ADI SDK); the
   16000-tick storage chunks are "blocks" here. Don't mix the two in the UI.
+- **Before every push: `python scripts/tests_as_on_github.py`** (about 11 min on a Mac). It runs the whole suite in one
+  process, as GitHub does, three times at once: as it is, as on another computer (`pytest --elsewhere`: narrower letters and
+  the wheel of another system; on a Mac with the slow cores alone), and with the letters of GitHub's Windows computers
+  (`--squares`). Running parts of the suite side by side is for the work in between. A test never counts on a job of a
+  worker being done, on a fixed time or on the width of a text: the viewer tests wait with `helpers.at_rest` and measure with
+  the font they have (`docs/beslutninger.md` 2027-01-02 (8)).
 - `pytest` takes a few minutes with the viewer tests (about 3½ min for the whole
   suite on a 4-core Linux machine, measured 2026-11-15). The integration tests need `ADICHTION_SAMPLES` pointing at
   a folder with real files (they skip otherwise); the inference one takes a
@@ -161,6 +174,12 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `SubBlockIndex` keeps such sub-blocks in `OwnBlocks`, and `index.any_own_blocks()` lets the hot paths skip the
   per-record questions for every other file. `tests/test_slow_channels.py` covers the reader, `check`, `verify`, the
   exports, `infer`, `bench` and the viewer's curves, `tests/ui/test_slow_channels_ui.py` the `MainWindow`.
+- **A record can leave channels out** (`docs/FORMAT.md` §3.4, `docs/beslutninger.md` 2026-12-28): `AdichtFile.has_data(c)`
+  says that some record stores the channel, `Record.has_data(c)` that this one does. Look a channel's entry up with
+  `channel_record(r, c)` (None where it is left out), never by its place in `RecordInfo.channels`, and take what a channel
+  is (rate, units, range) from `AdichtFile.first_record(c)`, never from `records[0]`. In a table such a channel is NaN.
+  `synth.SynthRecord` writes such records (a channel missing from `data`, `slots=`); `tests/test_channel_slots.py` and
+  `tests/ui/test_channel_slots_ui.py` cover them.
 - **The older formats v10 and v15** (`docs/FORMAT.md` §1.6 and §3.8, `docs/beslutninger.md` 2026-12-28 and 2026-12-31):
   known from a contributor's three recordings, only synthetic files here (`synth.write_synthetic(version=10)` or `15`,
   `tests/test_v10.py`, `tests/ui/test_old_formats_ui.py`). `chartdata.parse_v10` searches the Map stream, which has no
@@ -213,7 +232,8 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   test checks all three agree. Windows MSI unsigned in CI and Certum-signed
   locally afterwards (`scripts/sign-msi-certum.sh`), macOS dmg signed+notarised
   only with the Apple secrets (`docs/SIGNING.md`), Ubuntu 24.04 `.deb` via
-  Docker.
+  Docker. The dmg ships other versions of PySide6, OpenCV and numpy than pip picks
+  (`min_os_version`); the `dmg-packages` job in `tests.yml` runs the suite on them.
 - Package catalogues (`packaging/`, `docs/RELEASING.md` §7): a Homebrew cask, winget
   manifests and a Flatpak manifest for the released version, rewritten after a release
   (and after the MSI is signed) by `python packaging/update.py X.Y.Z --verify --validate`;

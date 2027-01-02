@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  QT_QPA_PLATFORM: offscreen          # the viewer tests run headless
+  PYQTGRAPH_QT_LIB: PySide6
+  PYTHONIOENCODING: utf-8
+
 jobs:
   pytest:
     # The matrix label stays "ubuntu-latest" so the check names do not change, but the runner
@@ -16,10 +21,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.11", "3.12"]
-    env:
-      QT_QPA_PLATFORM: offscreen      # the viewer tests run headless
-      PYQTGRAPH_QT_LIB: PySide6
-      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -35,3 +36,21 @@ jobs:
       - run: python -m adichtion --version
       - name: The viewer imports and builds its window headless
         run: python -c "from PySide6.QtWidgets import QApplication; from adichtion.ui import theme; from adichtion.ui.main_window import MainWindow; app = QApplication([]); theme.apply_theme(app); w = MainWindow(); assert w.stack is not None; w.close(); print('GUI OK')"
+
+  dmg-packages:
+    # The dmg is made for macOS 12 (min_os_version in pyproject.toml), so it ships other versions of PySide6,
+    # OpenCV and numpy than pip picks for the jobs above. Here briefcase creates the app as release.yml does (same
+    # Python), and the suite runs on the app's own packages. The Windows and Ubuntu installers get the versions of
+    # the 3.12 jobs above.
+    name: pytest (the dmg's packages)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "briefcase>=0.4.5" "pytest>=7.0" "hypothesis>=6.0"
+      - run: briefcase create macOS --no-input
+      - run: PYTHONPATH="$APP/app:$APP/app_packages" python -m pytest -q
+        env:
+          APP: ${{ github.workspace }}/build/adichtion/macos/app/adichtion.app/Contents/Resources

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -73,10 +73,19 @@ class Timeline:
         self.stops = np.array([b.stop_s for b in self.blocks], dtype=np.float64)
         self.rates = np.array([b.tick_rate_hz for b in self.blocks], dtype=np.float64)
         self.block_ticks = np.array([b.ticks for b in self.blocks], dtype=np.int64)
+        self._per_channel: dict[tuple[str, int], Any] = {}
         self.comments: list[CommentMark] = []
         for b, r in zip(self.blocks, f.records):
             for c in r.comments:
                 self.comments.append(CommentMark(b.start_s + c.tick / b.tick_rate_hz, b, c))
+
+    def per_channel(self, name: str, channel: int, work_out: Callable[[], Any]) -> Any:
+        """Something about a channel that stays the same while the file is open, worked out once (``lod`` keeps what its
+        curves need of every record here, so that drawing one does not go through the records each time)."""
+        key = (name, channel)
+        if key not in self._per_channel:
+            self._per_channel[key] = work_out()
+        return self._per_channel[key]
 
     # -- lookups ------------------------------------------------------------------
     @property

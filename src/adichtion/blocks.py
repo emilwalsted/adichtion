@@ -137,18 +137,19 @@ def packbits_decode(src: bytes | memoryview) -> bytes:
     -128 -> ``1 - n`` repeats); LabChart emits it, and treating it as a no-op
     loses 129 bytes and corrupts the upper bit planes of the block."""
     src = bytes(src)
-    out = bytearray()
+    out: list[bytes] = []
+    add = out.append
     i, n = 0, len(src)
     while i < n:
         k = src[i]
-        i += 1
         if k < 128:
-            out += src[i:i + k + 1]
-            i += k + 1
+            j = i + k + 2
+            add(src[i + 1:j])
+            i = j
         else:
-            out += src[i:i + 1] * (257 - k)
-            i += 1
-    return bytes(out)
+            add(src[i + 1:i + 2] * (257 - k))
+            i += 2
+    return b"".join(out)
 
 
 def packbits_encode(data: bytes) -> bytes:
@@ -204,26 +205,70 @@ def unpack_planes(buf: bytes, n_planes: int, n_samples: int, word_reversed: bool
     return bits[:, :n_samples]
 
 
+def _plane_matrix(buf: bytes, n_planes: int, n_samples: int, word_reversed: bool = False) -> np.ndarray:
+    """The ``(n_planes, bytes)`` of a buffer by the rules of :func:`unpack_planes`: its own plane size where that
+    differs, zeros where it is cut short, whole words only for the float32 convention, and the same error when the
+    planes are too small for the samples."""
+    pb = plane_bytes(n_samples)
+    if len(buf) % n_planes == 0 and len(buf) // n_planes != pb:
+        pb = len(buf) // n_planes
+    need = n_planes * pb
+    if len(buf) < need:
+        buf = buf + bytes(need - len(buf))
+    planes = np.frombuffer(buf, dtype=np.uint8, count=need).reshape(n_planes, pb)
+    if word_reversed:
+        planes = planes[:, : pb // 4 * 4]
+    if planes.shape[1] * 8 < n_samples:
+        raise BlocksFormatError(f"{n_planes} bit planes of {pb} bytes cannot hold {n_samples} samples")
+    return planes
+
+
+def _transpose_bits(planes: np.ndarray) -> np.ndarray:
+    """``(8 g, bytes)`` bit planes to ``(g, 8 * bytes)`` bytes: byte ``i`` of row ``r`` holds the bits that planes
+    ``8 r`` to ``8 r + 7`` have for sample ``i``, the first plane in the lowest bit.  Eight bytes at a time, as an 8 x 8
+    bit matrix in a 64-bit word that is transposed by three rounds of exchanging bits (Hacker's Delight, 7-3): a tenth
+    of the time of unpacking every bit to a byte and shifting it into place."""
+    g, pb = planes.shape[0] // 8, planes.shape[1]
+    x = np.array(planes.reshape(g, 8, pb).transpose(0, 2, 1), order="C").view("<u8")[..., 0]
+    for shift, mask in ((7, 0x00AA00AA00AA00AA), (14, 0x0000CCCC0000CCCC), (28, 0x00000000F0F0F0F0)):
+        k = np.uint64(shift)
+        t = x >> k
+        t ^= x
+        t &= np.uint64(mask)
+        x ^= t
+        t <<= k
+        x ^= t
+    return x.view(np.uint8)
+
+
 def decode_int16_planes(buf: bytes, n_samples: int) -> np.ndarray:
     """Decode a 17-plane sign-magnitude delta buffer to int16 counts (as int32)."""
-    bits = unpack_planes(buf, INT16_PLANES, n_samples).astype(np.int64)
-    m = np.zeros(n_samples, dtype=np.int64)
-    for p in range(INT16_PLANES):
-        m |= bits[p] << p
-    d = np.where(m & 1, -(m >> 1), m >> 1)
-    x = (np.cumsum(d) + 32768) % 65536 - 32768  # int16 arithmetic wraps
-    return x.astype(np.int32)
+    planes = _plane_matrix(buf, INT16_PLANES, n_samples)
+    low = _transpose_bits(planes[:16])
+    sym = np.empty((low.shape[1], 2), dtype=np.uint8)
+    sym[:, 0], sym[:, 1] = low[0], low[1]
+    m = sym.view("<u2")[:, 0].astype(np.uint16)         # planes 0 to 15: the sign, and the magnitude less its top bit
+    negative = m & np.uint16(1)
+    m >>= np.uint16(1)
+    if planes[16].any():                                # a step of 32768 or more: rare
+        m |= np.unpackbits(planes[16], bitorder="little").astype(np.uint16) << np.uint16(15)
+    m ^= np.uint16(0) - negative                        # two's complement where the sign is set
+    m += negative
+    return np.cumsum(m[:n_samples], dtype=np.uint16).view(np.int16).astype(np.int32)       # int16 arithmetic wraps
 
 
 def decode_float32_deltas(buf: bytes, n_samples: int) -> np.ndarray:
-    """Return the stored float32 differences of a 32-plane buffer (plane 0 = bit
-    31; samples reversed within each 32-bit word).  ``d[0]`` is the first
-    sample itself."""
-    bits = unpack_planes(buf, FLOAT32_PLANES, n_samples, word_reversed=True).astype(np.uint32)[::-1]
-    v = np.zeros(n_samples, dtype=np.uint32)
-    for p in range(FLOAT32_PLANES):
-        v |= bits[p] << np.uint32(p)
-    return v.view(np.float32)
+    """Decode a 32-plane buffer to the stored float32 differences."""
+    planes = _plane_matrix(buf, FLOAT32_PLANES, n_samples, word_reversed=True)
+    words = planes.shape[1] // 4
+    # plane 31 is stored first, and the samples of a word run from its top bit down: with the planes and the bytes of
+    # every word turned round, only the order within each byte is left, which is the order of the transposed rows
+    turned = planes.reshape(FLOAT32_PLANES, words, 4)[::-1, :, ::-1].reshape(FLOAT32_PLANES, words * 4)
+    rows = _transpose_bits(turned).view("<u8").byteswap().view(np.uint8)
+    out = np.empty((rows.shape[1], 4), dtype=np.uint8)
+    for k in range(4):
+        out[:, k] = rows[k]
+    return out.view("<f4")[:n_samples, 0].astype(np.float32, copy=False)
 
 
 def decode_float32(deltas: np.ndarray, prev_last: float = 0.0) -> np.ndarray:
@@ -280,13 +325,15 @@ class SubBlockIndex:
     stream).  Without ``own`` the channel count is derived: the number of sub-blocks must be
     ``n_channels * total_blocks``.  That order is the chain's own when every channel is on the record's
     blocks (FORMAT.md §4), and the scan fallback passes the walk of the chain.  ``own`` gives the blocks of
-    their own by ``(record, channel)``, with ``n_channels``; :attr:`subblocks` is then every sub-block in
+    their own by ``(record, channel)``, and ``present`` the channels each record stores where a record can leave
+    some out (FORMAT.md §3.4), both with ``n_channels``; with either, :attr:`subblocks` is every sub-block in
     stream order (sorted by offset), each numbered by its place there.
     """
 
     def __init__(self, subblocks: Sequence[SubBlock], blocks_per_record: Sequence[Sequence[int]],
                  channel_dtypes: Optional[Sequence[str]] = None,
-                 own: Optional[Mapping[tuple[int, int], OwnBlocks]] = None, n_channels: Optional[int] = None):
+                 own: Optional[Mapping[tuple[int, int], OwnBlocks]] = None, n_channels: Optional[int] = None,
+                 present: Optional[Sequence[Sequence[int]]] = None):
         self.subblocks = list(subblocks)
         self.blocks_per_record = [list(b) for b in blocks_per_record]
         total_blocks = sum(len(b) for b in self.blocks_per_record)
@@ -295,10 +342,15 @@ class SubBlockIndex:
         self._own_ticks: dict[tuple[int, int], tuple[int, ...]] = {}
         self._own_rate: dict[tuple[int, int], tuple[int, int]] = {}
         self._grid = self.subblocks                         # the channels on the record's blocks
-        self._column: Optional[list[list[int]]] = None      # with own: a channel's column among them (-1: own)
-        self._stride: Optional[list[int]] = None            # with own: how many there are, per record
-        if own:
-            self._take_own_blocks(own, n_channels, total_blocks)
+        # with own or a channel left out: a channel's column among them (-1: blocks of its own, -2: not stored in the
+        # record), how many there are per record, and the first record that stores each channel
+        self._column: Optional[list[list[int]]] = None
+        self._stride: Optional[list[int]] = None
+        self._first: Optional[list[Optional[int]]] = None
+        # ``present``: the channels each record stores; a record may leave slots inactive or unlisted
+        absent = present is not None and any(set(range(n_channels or 0)) - set(chs) for chs in present)
+        if own or absent:
+            self._take_own_blocks(own or {}, n_channels, total_blocks, present)
         else:
             if total_blocks == 0 or len(self.subblocks) % total_blocks:
                 raise BlocksFormatError(
@@ -310,7 +362,7 @@ class SubBlockIndex:
         for r, blocks in enumerate(self.blocks_per_record):
             self._record_base.append(base)
             base += len(blocks) * (self.n_channels if self._stride is None else self._stride[r])
-        if own:
+        if own or absent:
             if len(self._grid) != base:
                 raise BlocksFormatError(f"{len(self._grid)} sub-blocks for {base} blocks of the channels "
                                         f"at the tick rate")
@@ -319,7 +371,7 @@ class SubBlockIndex:
         self._check_sample_counts()
 
     def _take_own_blocks(self, own: Mapping[tuple[int, int], OwnBlocks], n_channels: Optional[int],
-                         total_blocks: int) -> None:
+                         total_blocks: int, present: Optional[Sequence[Sequence[int]]] = None) -> None:
         n_own = sum(len(ob.subblocks) for ob in own.values())
         if total_blocks == 0:
             raise BlocksFormatError(f"{len(self.subblocks) + n_own} sub-blocks cannot be divided over 0 blocks")
@@ -340,14 +392,18 @@ class SubBlockIndex:
         self._column, self._stride = [], []
         for r in range(n_records):
             column, k = [], 0
+            stored = set(range(n_channels)) if present is None else set(present[r])
             for ch in range(n_channels):
-                if (r, ch) in self._own_rate:
+                if ch not in stored:
+                    column.append(-2)               # not stored in this record
+                elif (r, ch) in self._own_rate:
                     column.append(-1)
                 else:
                     column.append(k)
                     k += 1
             self._column.append(column)
             self._stride.append(k)
+        self._first = [next((r for r in range(n_records) if self._column[r][ch] != -2), None) for ch in range(n_channels)]
 
     def _number_in_stream_order(self) -> None:
         """:attr:`subblocks` becomes every sub-block in stream order, each numbered by its place there (the cache
@@ -415,11 +471,13 @@ class SubBlockIndex:
                             raise BlocksFormatError(f"record {r} block {b} channel {ch}: {sb.n_samples} samples "
                                                     f"where the block index counts {n}")
 
-    def get(self, record: int, block: int, channel: int) -> SubBlock:
-        """The sub-block of the channel's ``block``-th block in ``record``."""
+    def get(self, record: int, block: int, channel: int) -> Optional[SubBlock]:
+        """The sub-block of the channel's ``block``-th block in ``record``; None for a channel the record leaves out."""
         if self._column is None:
             return self.subblocks[self._record_base[record] + block * self.n_channels + channel]
         column = self._column[record][channel]
+        if column == -2:
+            return None
         if column < 0:
             return self._own_subs[(record, channel)][block]
         return self._grid[self._record_base[record] + block * self._stride[record] + column]
@@ -428,14 +486,25 @@ class SubBlockIndex:
         return [self.get(record, b, channel) for b in range(self.n_blocks(record, channel))]
 
     def n_blocks(self, record: int, channel: int) -> int:
-        """The channel's blocks in ``record``: the record's, or its own count for a channel below the tick rate."""
+        """The channel's blocks in ``record``: the record's, its own count for a channel below the tick rate, 0 for a
+        channel the record leaves out."""
         if self._column is not None and self._column[record][channel] < 0:
-            return len(self._own_subs[(record, channel)])
+            return len(self._own_subs.get((record, channel), ()))
         return len(self.blocks_per_record[record])
 
     def has_own_blocks(self, record: int, channel: int) -> bool:
         """True for a channel sampled below the tick rate, whose blocks are its own, not the record's."""
-        return self._column is not None and self._column[record][channel] < 0
+        return self._column is not None and self._column[record][channel] == -1
+
+    def is_stored(self, record: int, channel: int) -> bool:
+        """False for a slot the record leaves inactive or does not list: it holds no samples there."""
+        return self._column is None or self._column[record][channel] != -2
+
+    def first_record(self, channel: int) -> Optional[int]:
+        """The first record that stores the channel; None when no record does (a slot that is never used)."""
+        if not 0 <= channel < self.n_channels:
+            return None
+        return 0 if self._first is None else self._first[channel]
 
     def any_own_blocks(self) -> bool:
         """Whether any channel has blocks of its own in any record (the per-record questions can then be skipped)."""
@@ -446,11 +515,11 @@ class SubBlockIndex:
         return self._own_rate.get((record, channel)) if self._own_rate else None
 
     def channel_dtype(self, channel: int) -> str:
-        """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``
-        (decided once per channel: the sub-blocks do not change after opening)."""
+        """``"float32"`` if any sub-block of the channel is 32-bit, else ``"int16"``; ``"none"`` for a channel no
+        record stores (decided once per channel: the sub-blocks do not change after opening)."""
         memo = self.__dict__.setdefault("_dtype_memo", {})
         if channel not in memo:
-            memo[channel] = "int16"
+            memo[channel] = "int16" if self.has_data(channel) else "none"
             for r in range(len(self.blocks_per_record)):
                 if any(self.get(r, b, channel).is_float for b in range(self.n_blocks(r, channel))):
                     memo[channel] = "float32"
@@ -464,6 +533,8 @@ class SubBlockIndex:
             if own is not None:
                 return own[0] / own[1]
         blocks = self.blocks_per_record[record]
+        if not self.is_stored(record, channel):
+            return 0.0
         if not blocks:
             return 1.0
         sb = self.get(record, 0, 0 if self.n_channels == 0 else channel)
@@ -488,8 +559,8 @@ class SubBlockIndex:
 
     def sample_bounds(self, record: int, channel: int) -> np.ndarray:
         """The first sample of each of the channel's blocks in ``record`` and the end of the last (int64,
-        ``n_blocks + 1`` values; computed once and read-only, and shared by the channels of a record that
-        store a sample per tick)."""
+        ``n_blocks + 1`` values, so a single 0 for a channel the record leaves out; computed once and read-only,
+        and shared by the channels of a record that store a sample per tick)."""
         own = self._own_rate.get((record, channel)) if self._own_rate else None
         spt = 1.0 if own is not None else self.samples_per_tick(record, channel)
         key = (record, -1) if own is None and spt == 1.0 else (record, channel)
@@ -500,6 +571,8 @@ class SubBlockIndex:
                 subs = self._own_subs[(record, channel)]
                 counts = np.fromiter((sb.n_samples for sb in subs), dtype=np.int64, count=len(subs))
                 got = np.concatenate([np.zeros(1, dtype=np.int64), np.cumsum(counts)])
+            elif not self.is_stored(record, channel):
+                got = np.zeros(1, dtype=np.int64)
             else:
                 ticks = np.cumsum([0] + self.blocks_per_record[record], dtype=np.int64)
                 if spt != 1.0:
@@ -521,5 +594,5 @@ class SubBlockIndex:
         return BLOCK_TICKS * self.block_tick_scale(record, channel)
 
     def has_data(self, channel: int) -> bool:
-        """Every channel of a ``.adicht`` file stores its samples."""
-        return 0 <= channel < self.n_channels
+        """Whether any record stores the channel."""
+        return self.first_record(channel) is not None

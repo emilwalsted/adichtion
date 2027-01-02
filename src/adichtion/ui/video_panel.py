@@ -173,6 +173,9 @@ class VideoPanel(QWidget):
             return
         if self._driving:
             return                                   # our own tick coming back round
+        if not self.has_videos:
+            self._t = t                              # no clip in any block: the panel is not shown
+            return
         self._locate(t)
         if self._playing:
             self._stop_at = None                     # the cursor was moved from outside: the interval no longer bounds playback

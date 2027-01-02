@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QTimer
 
 from adichtion import perf
-from helpers import pump, wait_until
+from helpers import no_room, pump, wait_until
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +41,7 @@ def test_on_the_steps_are_timed_and_only_numbers_are_written(qapp, synthetic, tm
     w.show()
     try:
         assert isinstance(w._stall, StallMonitor)
+        no_room(w)
         w.open_file_sync(synthetic["path"])
         assert wait_until(qapp, lambda: all(p.level == "envelope" for p in w.stack.plots), timeout=20)
         pump(qapp, 0.2)
@@ -85,6 +86,8 @@ def test_a_pan_is_broken_into_its_steps_and_counted(qapp, synthetic):
     perf.configure(True, stream=io.StringIO())
     w = _opened(qapp, synthetic)
     try:
+        w.stack.set_cursor(12.0)                                      # (without one the cursor item is hidden and not painted)
+        pump(qapp, 0.1)
         perf.configure(True, stream=io.StringIO())                    # only the pan below
         master = w.stack._master()
         for _ in range(5):
@@ -164,11 +167,12 @@ def test_bench_pan_drives_the_window_and_reports_only_numbers(synthetic, tmp_pat
     cli_main(["bench", str(path), "--pan", "6", "--json"])
     r = json.loads(capsys.readouterr().out)["pan"]
     assert r["scenario"]["pan_steps"] == 6 and r["scenario"]["zoom_steps"] == 3 and r["scenario"]["channels_shown"] == 4
+    assert r["scenario"]["kept_in_memory"] in ("everything", "overviews", "on demand") and r["scenario"]["loaded"] == 1
     assert r["events"]["input.swipe"]["count"] == 6 and r["events"]["input.wheel"]["count"] == 3
     assert r["counts"]["signal.x_range"] == 9 and r["counts"]["paint.plot"] > 0
     cli_main(["bench", str(path), "--pan", "4"])
     table = capsys.readouterr().out
-    assert "pan        4 pan + 2 zoom steps" in table and "stack.x_range" in table and "counts:" in table
+    assert "pan        4 pan + 2 zoom steps" in table and "stack.x_range" in table and "counts:" in table and "kept in memory: " in table
     text = (json.dumps(r) + table).lower()
     for forbidden in ("subj-0042", "baseline", "flow", "pmo", "inh2o", str(tmp_path).lower()):
         assert forbidden not in text, forbidden

@@ -51,8 +51,8 @@ MEMORY_LIMIT = 256 * 1024 ** 2  # peak Python/numpy allocation while reading one
 @functools.lru_cache(maxsize=None)
 def bases() -> dict[str, bytes]:
     """The undamaged documents, once per session: the three .adicht layouts, a fragmented
-    container, the older formats v10 and v15, a file with channels below the tick rate and a
-    LabChart for Mac document."""
+    container, the older formats v10 and v15, a file with channels below the tick rate, one whose
+    records leave channels out and a LabChart for Mac document."""
     folder = tempfile.mkdtemp(prefix="adichtion-fuzz-")
     channels, records = make_document()
     out = {}
@@ -92,6 +92,19 @@ def bases() -> dict[str, bytes]:
     write_synthetic(path, schannels, srecords, tick_rate=1000, slow_placement="record_start")
     with open(path, "rb") as fh:
         out["slow"] = fh.read()
+    # records that leave channels out (docs/FORMAT.md §3.4): inactive slots, and a list shorter than the header's
+    rng = np.random.default_rng(17)
+    urecords = []
+    for ticks, stored, slots in ((20000, (0, 2), 3), (5000, (1, 3), 4)):
+        r = SynthRecord(ticks, comments=[(ticks // 2, -1, "c")], slots=slots)
+        x = np.cumsum(rng.integers(-5, 6, ticks))
+        r.data = {c: x[::2] if c == 2 else (x * 0.5).astype(np.float32) if c == 3 else x for c in stored}
+        urecords.append(r)
+    path = os.path.join(folder, "slots.adicht")
+    write_synthetic(path, [SynthChannel("A"), SynthChannel("B"), SynthChannel("Slow", rate_hz=500),
+                           SynthChannel("Calc", "float32")], urecords, tick_rate=1000)
+    with open(path, "rb") as fh:
+        out["slots"] = fh.read()
     rng = np.random.default_rng(11)
     mch = [SynthMacChannel("EMG", 1, "V", 2.048),
            SynthMacChannel("Pdi", 0, calculation="Arithmetic", expression="Ch3-Ch1"),

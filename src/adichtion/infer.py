@@ -30,7 +30,7 @@ has the background and the evidence.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
@@ -131,11 +131,16 @@ def _units_label(rec: Record, channel: int) -> str:
     return "V" if u.has_lsb else ""
 
 
+def _go_on() -> None:
+    """Between two tests, for a caller with nothing else to do."""
+
+
 class _Fitter:
     """Least squares on a subsample, exact error on the full range, with coefficient snapping."""
 
-    def __init__(self, y: np.ndarray, step: int):
+    def __init__(self, y: np.ndarray, step: int, between: Callable[[], None] = _go_on):
         self.y = y
+        self.between = between
         self.sub = slice(None, None, step)
         self.ones = np.ones_like(y)
 
@@ -143,6 +148,7 @@ class _Fitter:
         return np.vstack(list(cols) + [self.ones]).T
 
     def fit(self, cols: Sequence[np.ndarray]) -> tuple[np.ndarray, float]:
+        self.between()
         A = self.design(cols)
         coef, *_ = np.linalg.lstsq(A[self.sub], self.y[self.sub], rcond=None)
         return coef, float(np.abs(A @ coef - self.y).max())
@@ -151,6 +157,7 @@ class _Fitter:
         """Round the coefficients to the fewest decimals that keep the error within ``bound``."""
         A = self.design(cols)
         for nd in range(0, 7):
+            self.between()
             c = np.round(coef, nd)
             err = float(np.abs(A @ c - self.y).max())
             if err <= bound:
@@ -220,7 +227,7 @@ def spirometry_volume(flow: np.ndarray, dt: float, dead_space: float = 0.4, rati
 
 
 def _fit_spiro_volume(x: np.ndarray, y: np.ndarray, dt: float, q: float, bound: float,
-                      source_name: str, source: int) -> Optional[Hypothesis]:
+                      source_name: str, source: int, between: Callable[[], None] = _go_on) -> Optional[Hypothesis]:
     """Find dead space, ratio and corrected phase of a :func:`spirometry_volume` reproducing ``y``."""
     inc = np.diff(y)
     xs = x[1:] * dt
@@ -230,6 +237,7 @@ def _fit_spiro_volume(x: np.ndarray, y: np.ndarray, dt: float, q: float, bound: 
 
     def evaluate(ds: float, sign: int) -> tuple[float, float]:
         """Best ratio for this dead space (linear least squares) and the resulting error."""
+        between()
         plain, corrected = spirometry_volume_parts(x, dt, ds, sign)
         cc = float(np.dot(corrected, corrected))
         if cc <= 0:
@@ -340,7 +348,7 @@ def _fit_spiro_flow(rec: Record, channel: int, source: int, start: int, stop: in
 # ----------------------------------------------------------------------------- moving RMS
 
 def _fit_rms(rec: Record, channel: int, source: int, start: int, stop: int, y_stored: np.ndarray,
-             max_window: int) -> Optional[Hypothesis]:
+             max_window: int, between: Callable[[], None] = _go_on) -> Optional[Hypothesis]:
     """Search window length and alignment of a moving RMS of ``source`` (counts) reproducing ``channel``."""
     margin = max_window + 2
     a0 = max(0, start - margin)
@@ -365,6 +373,7 @@ def _fit_rms(rec: Record, channel: int, source: int, start: int, stop: int, y_st
     ys = y[sub]
 
     def err(w: int, lag: int, positions: np.ndarray, target: np.ndarray) -> float:
+        between()
         hi = idx[positions] + lag + 1
         lo = hi - w
         m = np.sqrt(np.maximum(cs[hi] - cs[lo], 0) / w)
@@ -434,12 +443,17 @@ def _comparable(rec: Record, channel: int, start: int, stop: int,
 
 
 def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_000,
-                  sources: Optional[Sequence[int]] = None, rms_max_window: int = 4000) -> list[Hypothesis]:
+                  sources: Optional[Sequence[int]] = None, rms_max_window: int = 4000, *,
+                  between: Callable[[], None] = _go_on) -> list[Hypothesis]:
     """Test the standard calculations for ``channel`` against the other channels
     of ``rec`` over ticks ``[start, start+length)``; best hypotheses first.  Nothing is
     tested (the list is empty) when the range holds fewer than 100 ticks or 100 of the
     channel's samples (none for a channel the file does not store), or when no other channel
-    is stored at its rate with as many samples (:func:`_comparable`)."""
+    is stored at its rate with as many samples (:func:`_comparable`).
+
+    ``between`` is called every few milliseconds of the work, between two steps of it.  A program that
+    runs this in the background waits there while it has something more urgent to do, or raises an
+    exception of its own to end the search."""
     f: AdichtFile = rec.file
     n_ch = f.n_channels
     stop = min(rec.ticks, start + length)
@@ -457,12 +471,15 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
     tol = 8 * q
     names = {c: f"Ch{c + 1}" for c in range(n_ch)}
     others = _comparable(rec, channel, start, stop, sources)
-    phys = {c: rec.read(c, start, stop) for c in others}
+    phys = {}
+    for c in others:
+        between()
+        phys[c] = rec.read(c, start, stop)
     others = [c for c in others if len(phys[c]) == len(y)]      # as read: the counts above say the same
     phys = {c: phys[c] for c in others}
     is_raw = {c: f.index.channel_dtype(c) == "int16" for c in others}
     raw_lsb = {c: (_phys_scale(rec, c) if is_raw[c] else 0.0) for c in others}
-    fitter = _Fitter(y, max(1, (len(y) if own else stop - start) // 25_000))
+    fitter = _Fitter(y, max(1, (len(y) if own else stop - start) // 25_000), between)
     hyps: list[Hypothesis] = []
     dt = 1.0 / (rec.sample_rate_hz(channel) if own else rec.tick_rate_hz)     # own: its sample interval
 
@@ -470,13 +487,14 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
     if start == 0 and abs(y[0]) <= max(tol, 1e-3 * np.abs(y).max()):
         bound = 16 * q + tol                          # float32 accumulation over the record
         for c, x in phys.items():
+            between()
             cum_err = float(np.abs(np.cumsum(x) * dt - y).max())
             if cum_err <= bound:
                 inc_err = float(np.abs(np.diff(y) - x[1:] * dt).max())
                 hyps.append(Hypothesis("integral", f"Integral of {names[c]} (reset at record start)", cum_err,
                                        bound, (c + 1,), {"dt": dt}, note=f"increment error {inc_err:.2g}"))
             elif _corr(np.diff(y), x[1:]) > 0.9:          # the increments follow x: a corrected integral?
-                h = _fit_spiro_volume(x, y, dt, q, bound, names[c], c + 1)
+                h = _fit_spiro_volume(x, y, dt, q, bound, names[c], c + 1, between)
                 if h is not None:
                     hyps.append(h)
 
@@ -496,6 +514,7 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
             hyps.append(Hypothesis("copy", _lin_desc([(a, names[c])], b, 0.0), err, tol, (c + 1,), {"a": a, "b": b},
                                    err / (abs(a) * raw_lsb[c]), note="the calculation used a finer version of the source than the stored counts"))
         elif is_raw[c] and not own:
+            between()
             h = _fit_spiro_flow(rec, channel, c, start, stop, y, tol)
             if h is not None:
                 hyps.append(h)
@@ -563,7 +582,7 @@ def infer_channel(rec: Record, channel: int, start: int = 0, length: int = 200_0
         for c in others:
             if not is_raw[c]:
                 continue
-            h = _fit_rms(rec, channel, c, start, stop, y_stored, rms_max_window)
+            h = _fit_rms(rec, channel, c, start, stop, y_stored, rms_max_window, between)
             if h is not None:
                 hyps.append(h)
 

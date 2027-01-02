@@ -18,9 +18,61 @@ versions follow [Semantic Versioning](https://semver.org/).
 - When a file cannot be read, the command line now shows what its header says before the error: the signature,
   the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
   the magic and version of the Map stream when the container opens (`container.header_summary`).
+- **A pinch on a trackpad zooms the time axis** around the fingers, and over a y-axis that axis.
+- `AdichtFile.keep(plan)` and `adichtion.memory`: how much of what has been decoded stays in memory. A program that uses
+  the library gets what it got before, a block cache with a limit, until it asks for more. `AdichtFile.held` gives a
+  stretch of the samples that are kept, without a copy.
+- `infer_channel(..., between=)`: a function that is called between two steps of the search, in which a program can wait or
+  end it.
+
+### Changed
+
+- **The viewer shows the recording at full resolution while it moves.** A curve is drawn with one stroke for each column
+  of the screen's pixels, from the lowest to the highest point the samples reach in it, and once the recording is in
+  memory it no longer turns coarse during a scroll or a zoom. The old curves were made for half the resolution of a
+  high-density screen, and 35 to 79 % of their pixels were not where the samples are. A channel with much noise looks
+  denser than before: that is the samples' own range.
+- **Scrolling and zooming are smooth:** 60 pictures a second with 9 channels, where there were 22 to 26, and the same with
+  21 (measured on an Apple M4 with a 60 Hz screen). Clicks, intervals, and switching channels on and off are more than
+  twice as fast, and all channels move in the same picture.
+- **A recording is loaded into memory when it is opened, when there is room for it.** What it takes is compared with the
+  memory that is free: a recording too large for that keeps its min/max overviews in memory and has its samples read as
+  they are needed, and one too large for the overviews is shown as before. Memory is given back when it becomes short
+  while the file is open. Half an hour of nine channels at 4 kHz takes 150 MB and is loaded in about a second. *View >
+  Index in the background* is now called *Load the recording in the background*; the choice made there is kept.
+- **Two fingers on a trackpad move the picture exactly as far as they go**; it used to move more than twice as far in a
+  large window. A swipe is either a pan or a zoom to its end, so one that is not quite level no longer zooms on the way.
+  This is for systems that say where a swipe begins and ends: macOS, and Linux under Wayland. A mouse wheel, and a
+  touchpad on Windows or X11, works as before.
+- The sample decoders are two to three times as fast, with the same samples to the bit.
+- The definitions of the calculated channels are worked out while you are not moving about in the recording, on one
+  processor core instead of all of them.
+- `adichtion bench --pan` loads the recording first, as the app does, and reports how much of it was kept in memory.
 
 ### Fixed
 
+- **The app could crash right after an export** (about once in 200 in a stress test).
+- The lowest channel was drawn lower than the others, as the time axis took its room from it. All rows are now equally
+  high until one of them is dragged.
+- On macOS the block cache was sized by the installed memory; it now follows the memory that is free, as on Windows and
+  Linux.
+- **Channels under the wrong names.** When a channel had been switched off in every record of a `.adicht` file, 1.2.0
+  and earlier could open the file with each channel after it under the name of the channel before, and did not say so:
+  the pressure was shown and exported as "Volume [cmH2O]". Where the records stored different channels, the values could
+  be wrong too. Every channel now has its own name, units and values. Those versions say "Map parsed by scan" in
+  `adichtion info` for such a file: export it again. Found with synthetic files; no recording of this kind has been
+  read here.
+- A `.adicht` file in which a record leaves channel slots inactive, or lists fewer channels than the file declares
+  (channels added after it was recorded), opens; most were refused with "sub-blocks cannot be divided". The layout is
+  known from the recordings of the contributor who added it (GitHub pull request #2) and has only been tested on
+  synthetic files here (docs/FORMAT.md §3.4). Such a channel has no samples in that record (`Record.has_data` is false,
+  `Record.read` returns nothing) and an empty column in a table with channels the record does store. Its rate, units and
+  range are those of the first record that stores it (`AdichtFile.first_record`).
+- A `.adicht` file whose channel list the parser cannot follow is refused when it holds sample data for another number
+  of channels than it lists: the fallback cannot tell which are missing, and gave the others the wrong names.
+- A LabChart for Mac document with an input that was switched off in some blocks can be exported with that input and the
+  others in one table; it stopped with "could not broadcast input array". Its column is empty in those blocks, and it is
+  named by the units it has in the others, not by "counts".
 - A `.adicht` file whose `Map` stream ends within its own header gives a `ChartDataError`, no longer a `struct.error`.
 - The export's notice for a `.adicht` file no longer says that its channels below the tick rate are up-sampled "as
   LabChart's own export does": the rule is verified on LabChart for Mac documents only. The notice (in the command

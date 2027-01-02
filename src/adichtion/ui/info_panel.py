@@ -225,7 +225,8 @@ class InfoPanel(QWidget):
             parts.append(f"{n_video} video clip{'s' if n_video != 1 else ''}")
         n_missing = sum(1 for c in range(f.n_channels) if not f.has_data(c))
         if n_missing:
-            parts.append(f"{n_missing} calculated channel{'s' if n_missing != 1 else ''} not stored")
+            what = "calculated channel" if f.kind == "mac" else "channel"
+            parts.append(f"{n_missing} {what}{'s' if n_missing != 1 else ''} not stored")
         if f.parse_mode == "scan":
             parts.append("read by the fallback scanner: block index and LSBs unknown")
         elif not f.chart.has_entries:           # a v10 or v15 file (docs/FORMAT.md §3.8)
@@ -237,7 +238,6 @@ class InfoPanel(QWidget):
         self._blocks_model.set_rows(f.records)
         self.blocks.setColumnHidden(_VIDEO_COLUMN, n_video == 0)   # no clip attached: no Video column
         # channels
-        rec0 = f.records[0] if f.records else None
         self.channels.setRowCount(f.n_channels)
         for c in range(f.n_channels):
             dtype = f.index.channel_dtype(c)
@@ -246,9 +246,9 @@ class InfoPanel(QWidget):
                 kind = "calculated, not stored" if f.channel_definition(c) else "no data"
             else:
                 kind = "calculated" if dtype == "float32" else "raw"
-            stored = f.has_data(c) and rec0 is not None
+            rec = f.records[f.first_record(c)] if f.has_data(c) and f.records else None
             vals = [c + 1, f.channel_titles[c], kind,
-                    f"{rec0.sample_rate_hz(c):g}" if stored else "", rec0.value_label(c) if stored else "",
+                    f"{rec.sample_rate_hz(c):g}" if rec else "", rec.value_label(c) if rec else "",
                     f"±{rng:g} V" if rng is not None else "", ""]
             for col, val in enumerate(vals):
                 self.channels.setItem(c, col, _item(val, Qt.AlignRight if col in (0, 3) else Qt.AlignLeft))

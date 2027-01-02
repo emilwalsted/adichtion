@@ -29,7 +29,8 @@ from . import __version__
 from .chartdata import tagged_strings
 from .container import AdichtContainer
 from .errors import AdichtionError
-from .export import FORMATS, can_upsample, export_selections, read_labchart_text, table_plan, upsampling_notice, whole_file
+from .export import (FORMATS, can_upsample, export_selections, not_stored_message, read_labchart_text, table_plan,
+                     upsampling_notice, whole_file)
 from .file import AdichtFile, Selection
 from . import videoclip
 
@@ -63,13 +64,13 @@ def cmd_info(a: argparse.Namespace) -> None:
                   f"Chart Data {'.'.join(map(str, f.chart.format_version))}, Map parsed by {f.parse_mode}"
                   + (f", {sum(1 for v in f.videos if v.has_video)} videos in '{os.path.basename(f.movies_folder)}'" if f.videos else ""))
         print("channels (units of record 1):")
-        rec0 = f.records[0] if f.records else None
         for ci in f.channels:
             if not f.has_data(ci.index):
                 d = f.channel_definition(ci.index)
                 print(f"  {ci.index + 1:3d} {ci.title:20} not stored" + (f"  (calculated: {d})" if d else "  (no data)"))
                 continue
-            rate = rec0.sample_rate_hz(ci.index) if rec0 else float("nan")
+            rec = f.records[f.first_record(ci.index)] if f.records else None
+            rate = rec.sample_rate_hz(ci.index) if rec else float("nan")
             u = ci.units
             conv = ""
             if u is not None:
@@ -78,8 +79,9 @@ def cmd_info(a: argparse.Namespace) -> None:
                     conv += f"  [{u.calibration[0]} -> {u.calibration[2]}, {u.calibration[1]} -> {u.calibration[3]}]"
             rng = f"{ci.range_volts:g} V" if ci.range_volts is not None else ("-" if ci.dtype == "float32" else "?")
             lsb = f"{u.lsb:.4g}" if u is not None and u.has_lsb else "?"
-            label = rec0.value_label(ci.index) if rec0 else ""
-            print(f"  {ci.index + 1:3d} {ci.title:20} {ci.dtype:8} {rate:8g} Hz  range {rng:>7}  lsb {lsb:>9}  values in {label or '(stored units)':10}  conversion {conv}")
+            label = rec.value_label(ci.index) if rec else ""
+            print(f"  {ci.index + 1:3d} {ci.title:20} {ci.dtype:8} {rate:8g} Hz  range {rng:>7}  lsb {lsb:>9}  values in {label or '(stored units)':10}  conversion {conv}"
+                  + (f"  (not in record 1: as in record {rec.index + 1})" if rec and rec.index else ""))
         print("records:")
         for r in f.records:
             vid = ""
@@ -254,7 +256,7 @@ def cmd_check(a: argparse.Namespace) -> None:
                 sys.exit("MISMATCH: the block index of the Map stream and the Blocks_0 chain disagree")
         for rec in f.records:
             for ch in range(f.n_channels):
-                if not f.has_data(ch):
+                if not rec.has_data(ch):        # not stored in the file, or left out of this record
                     continue
                 # a Mac document's index holds the envelope of the signal before decimation:
                 # a decimated channel's samples lie inside it (MAC_FORMAT.md §3)
@@ -344,8 +346,7 @@ def cmd_export(a: argparse.Namespace) -> None:
         channels = _parse_channels(a.channels, f.n_channels)
         missing = [c + 1 for c in channels if not f.has_data(c)]
         if a.channels and missing:
-            sys.exit(f"error: channel(s) {', '.join(map(str, missing))} are not stored in this file "
-                     "(calculated channels of a LabChart for Mac document)")
+            sys.exit(f"error: {not_stored_message(f, missing)}")
         channels = [c for c in channels if f.has_data(c)]
         if a.range_volts:
             for item in a.range_volts:
