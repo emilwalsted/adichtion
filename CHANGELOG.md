@@ -18,9 +18,43 @@ versions follow [Semantic Versioning](https://semver.org/).
 - When a file cannot be read, the command line now shows what its header says before the error: the signature,
   the container format version (v10, v26, v29, ...), the cluster size and root entry of the header layout, and
   the magic and version of the Map stream when the container opens (`container.header_summary`).
+- **A pinch on a trackpad zooms the time axis** around the fingers.
+- `AdichtFile.keep(plan)` and `adichtion.memory`: how much of what has been decoded stays in memory. A program that uses
+  the library gets what it got before, a block cache with a limit, until it asks for more. `AdichtFile.held` gives a
+  stretch of the samples that are kept, without a copy.
+- `infer_channel(..., between=)`: a function that is called between two steps of the search, in which a program can wait or
+  end it.
+
+### Changed
+
+- **The viewer shows the recording at full resolution while it moves.** A curve is drawn with one stroke for each column
+  of the screen's pixels, from the lowest to the highest point the samples reach in it, and it no longer turns coarse
+  during a scroll or a zoom. The old curves were made for half the resolution of a high-density screen, and 35 to 79 %
+  of their pixels were not where the samples are. A channel with much noise looks denser than before: that is the
+  samples' own range.
+- **Scrolling and zooming are smooth:** 60 pictures a second where there were 22 to 26, for 9 channels and for 21
+  (measured on an Apple M4 with a 60 Hz screen). Clicks, intervals, and switching channels on and off are more than twice
+  as fast, and all channels move in the same picture.
+- **A recording is loaded into memory when it is opened, when there is room for it.** What it takes is compared with the
+  memory that is free: a recording too large for that keeps its min/max overviews in memory and has its samples read as
+  they are needed, and one too large for the overviews is shown as before. Memory is given back when it becomes short
+  while the file is open. Half an hour of nine channels at 4 kHz takes 150 MB and is loaded in about a second. *View >
+  Index in the background* is now called *Load the recording in the background*; the choice made there is kept.
+- **Two fingers on a trackpad move the picture exactly as far as they go**; it used to move more than twice as far in a
+  large window. A swipe is either a pan or a zoom to its end, so one that is not quite level no longer zooms on the way.
+  A mouse wheel works as before.
+- The sample decoders are two to three times as fast, with the same samples to the bit.
+- The definitions of the calculated channels are worked out while you are not moving about in the recording, on one
+  processor core instead of all of them.
+- `adichtion bench --pan` loads the recording first, as the app does, and reports how much of it was kept in memory.
 
 ### Fixed
 
+- **The app could crash right after an export** (about once in 200 in a stress test).
+- The lowest channel was drawn lower than the others, as the time axis took its room from it. All rows are now equally
+  high until one of them is dragged.
+- On macOS the block cache was sized by the installed memory; it now follows the memory that is free, as on Windows and
+  Linux.
 - **Channels under the wrong names.** When a channel had been switched off in every record of a `.adicht` file, 1.2.0
   and earlier could open the file with each channel after it under the name of the channel before, and did not say so:
   the pressure was shown and exported as "Volume [cmH2O]". Where the records stored different channels, the values could

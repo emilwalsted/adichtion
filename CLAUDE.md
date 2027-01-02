@@ -41,6 +41,9 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
    LabChart's up-sampling, `AdichtFile.block_table` (one flat table of the block index per channel, for the
    viewer's vectorised curves), video clips (and the timing of LabChart for Mac
    movies).
+   `memory.py` — how much of a recording is kept in memory: the plan (`Plan`, `choose`, `memory_status`) and the store
+   for the samples (`SampleStore`). `AdichtFile.keep(plan)` carries it out. The viewer asks for it; the library and
+   the command line stay with `Plan.ON_DEMAND` (docs/beslutninger.md 2027-01-02 (2)).
 5. `export.py` (with `matfile.py`, a numpy-only MATLAB level-5 writer), `cli.py` — export to
    LabChart text, CSV, TSV, Excel and MATLAB, and the command line. `videoclip.py` cuts the video of an exported
    interval into a clip with an ffmpeg program (stream copy or H.264; docs/beslutninger.md 2026-10-05 (4)); it is Qt-free
@@ -101,9 +104,12 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
 
 ## Working notes
 
-- **Block summaries and the cache** (`file._ChannelSummaries`, `_BlockCache`, `docs/beslutninger.md`
-  2026-10-04 (3)): `decode_block` leaves a 32-bucket min/max summary of each block it decodes for the
-  first time; `Record.summary_overview` / `overview(from_summaries=True)` (only `lod` asks for it) serves a
+- **Block summaries and the cache** (`file.ChannelSummaries`, `_BlockCache`, `docs/beslutninger.md`
+  2026-10-04 (3) and 2027-01-02 (2)): `decode_block` leaves a min/max summary of each block it decodes for the
+  first time, 32 buckets and, unless the plan is *on demand*, 512 finer cells. The blocks of all the records of a
+  channel lie end to end (`AdichtFile.summaries(channel)`); a record's own part is `summary_store`. The cells can be
+  given back while another thread reads them: look at `have` first and take the arrays once.
+  `Record.summary_overview` / `overview(from_summaries=True)` (only `lod` asks for it) serves a
   detail pass from them when every block in range has one and a pixel bucket is at least a summary bucket
   wide. The cache is limited in bytes and keeps 16-bit blocks as int16; `decode_block` still returns int32.
   Anything new that reads `Record.overview` keeps the exact (decoded) answer unless it opts in.
@@ -120,7 +126,7 @@ Author: Emil Ingerslev Walsted. The app is modelled on RespMech
   `perf.quiet_span` (aggregated, printed only above `slow_ms`) and `perf.count` (totals in the
   summary) serve the steps that run many times per pan step; the viewer's pan events are listed in
   `src/adichtion/ui/CLAUDE.md`. `adichtion bench FILE --pan` (`ui/panbench.py`, Qt imported only
-  when it runs, so `bench.py` stays Qt-free) drives a real `MainWindow`.
+  when it runs, so `bench.py` stays Qt-free) drives a real `MainWindow` with the recording loaded.
 
 - LabChart's "block" = this library's `Record` (following the ADI SDK); the
   16000-tick storage chunks are "blocks" here. Don't mix the two in the UI.
