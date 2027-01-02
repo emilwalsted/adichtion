@@ -16,14 +16,15 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import deque
 from functools import partial
 from typing import NamedTuple, Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPen
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFontMetrics, QPen, QWheelEvent
 from PySide6.QtWidgets import (QGraphicsItem, QGraphicsScene, QHBoxLayout, QLabel, QScrollArea, QScrollBar, QSizePolicy, QSplitter, QToolButton, QVBoxLayout,
                                QWidget)
 
@@ -274,9 +275,17 @@ def _spare_the_scene(view: pg.PlotWidget) -> None:
 
 
 class ChannelPlotWidget(pg.PlotWidget):
-    """A PlotWidget whose sideways wheel (a trackpad swipe, a tilt wheel) pans the time axis."""
+    """A PlotWidget whose sideways wheel (a trackpad swipe, a tilt wheel) pans the time axis.
+
+    Two fingers on a trackpad take hold of the picture: it moves as far as they do, and runs on when they let go.  What
+    a swipe is, a pan or a zoom, is settled by its first few points and kept to its end, so a swipe that is not quite
+    level does not zoom on the way; a zoom stops with the fingers, for one that runs on ends
+    nobody knows where.  A pinch zooms around the fingers.  A wheel mouse has no such phases and steps a tenth of the view
+    per notch.  Over the y-axis every one of them does what pyqtgraph makes of it: the wheel zooms that y-axis."""
 
     PAN_PER_NOTCH = 0.1                         # fraction of the view per 120 units of angle delta
+    LOCK_PT = 4.0                               # points a swipe covers before it is taken for a pan or a zoom
+    MOMENTUM_GAP_MS = 60.0                      # Qt ends the swipe when the fingers lift; movement that begins again this soon is its momentum
     FRAME_BURST_S = 0.5                         # repaints further apart than this are separate bursts, not frames
     SLOW_FRAME_MS = 40.0                        # frames (gaps) at least this long are printed, all are aggregated
 
@@ -295,15 +304,73 @@ class ChannelPlotWidget(pg.PlotWidget):
             gap = (t - last) * 1000.0
             perf.event("frame.gap", gap, quiet=gap < self.SLOW_FRAME_MS)
 
+    _gesture: Optional[str] = None              # what the swipe under way is: "pan", "zoom", "axis" (over the y-axis), None until it is settled
+    _swept = (0.0, 0.0)                         # what it has covered until then
+    _ended = False
+    _running_on = False                         # the fingers have lifted
+    _last_ms = -1e9
+
     def wheelEvent(self, ev):
+        if ev.phase() == Qt.NoScrollPhase:
+            self._wheel_step(ev)
+        else:
+            self._swipe(ev)
+
+    def _wheel_step(self, ev) -> None:
         d = ev.angleDelta()
         if abs(d.x()) > abs(d.y()):
-            vb = self.getPlotItem().getViewBox()
-            if hasattr(vb, "pan_fraction"):
-                vb.pan_fraction(-d.x() / 120.0 * self.PAN_PER_NOTCH)
-                ev.accept()
-                return
+            self.getPlotItem().getViewBox().pan_fraction(-d.x() / 120.0 * self.PAN_PER_NOTCH)
+            ev.accept()
+            return
         super().wheelEvent(ev)
+
+    def _swipe(self, ev) -> None:
+        phase, (dx, dy) = ev.phase(), self._points(ev)
+        now = float(ev.timestamp()) or time.perf_counter() * 1000.0
+        if phase == Qt.ScrollBegin:
+            self._running_on = self._ended and now - self._last_ms < self.MOMENTUM_GAP_MS and bool(dx or dy)
+            if not self._running_on:
+                body = self.getPlotItem().getViewBox().sceneBoundingRect().contains(self.mapToScene(ev.position().toPoint()))
+                self._gesture, self._swept = None if body else "axis", (0.0, 0.0)
+        elif phase == Qt.ScrollMomentum:
+            self._running_on = True
+        self._ended, self._last_ms = phase == Qt.ScrollEnd, now
+        if self._gesture == "axis":
+            self._wheel_step(ev)
+            return
+        ev.accept()
+        if self._gesture is None:
+            dx, dy = self._swept = self._swept[0] + dx, self._swept[1] + dy     # (nothing of the first points is lost)
+            if max(abs(dx), abs(dy)) < self.LOCK_PT:
+                return
+            self._gesture = "pan" if abs(dx) > abs(dy) else "zoom"
+        if self._gesture == "pan":
+            vb = self.getPlotItem().getViewBox()
+            if dx:
+                vb.pan_fraction(-dx / max(1.0, float(vb.width())))
+        elif dy and not self._running_on:
+            super().wheelEvent(QWheelEvent(ev.position(), ev.globalPosition(), QPoint(), QPoint(0, int(round(2.0 * dy))), ev.buttons(),
+                                           ev.modifiers(), phase, ev.inverted()))
+
+    @staticmethod
+    def _points(ev) -> tuple[float, float]:
+        """How far the fingers moved, in points.  On macOS the angle delta is twice that, and finer than the pixel delta,
+        which has been rounded; elsewhere it is the pixel delta that is in points."""
+        pixels, angle = ev.pixelDelta(), ev.angleDelta()
+        if sys.platform != "darwin" and not pixels.isNull():
+            return float(pixels.x()), float(pixels.y())
+        return angle.x() / 2.0, angle.y() / 2.0
+
+    def viewportEvent(self, ev) -> bool:
+        if ev.type() == QEvent.NativeGesture and ev.gestureType() == Qt.ZoomNativeGesture:
+            vb = self.getPlotItem().getViewBox()
+            x0, x1 = vb.viewRange()[0]
+            at = vb.mapSceneToView(self.mapToScene(ev.position().toPoint())).x()
+            with _input_span("pinch"):
+                vb.scaleBy(x=1.0 / max(0.1, 1.0 + ev.value()), center=(min(max(at, x0), x1), 0.0))
+            ev.accept()
+            return True
+        return super().viewportEvent(ev)
 
 
 class MarkersItem(pg.GraphicsObject):
